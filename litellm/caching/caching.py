@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import CACHED_STREAMING_CHUNK_DELAY
+from litellm.constants import CACHED_STREAMING_CHUNK_DELAY, EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.types.caching import *
 from litellm.types.utils import EmbeddingResponse, all_litellm_params
@@ -44,6 +44,21 @@ def print_verbose(print_statement):
             print(print_statement)  # noqa: T201
     except Exception:
         pass
+
+
+def exact_key_partition(auth: Any) -> str:
+    """Use authenticated identity only, never a header-mapped end user."""
+    key = getattr(auth, "api_key", None)
+    if getattr(auth, "is_session_token", False):
+        key = getattr(auth, "key_alias", None) or key
+    user = getattr(auth, "user_id", None)
+    email = getattr(auth, "user_email", None)
+    if not any(isinstance(value, str) and value.strip() for value in (key, user, email)):
+        return EXACT_CACHE_NO_PARTITION
+    identity = ("key", getattr(auth, "org_id", None), getattr(auth, "team_id", None), key, user, email)
+    if any(value is not None and not isinstance(value, str) for value in identity):
+        return EXACT_CACHE_NO_PARTITION
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class CacheMode(str, Enum):
@@ -306,40 +321,38 @@ class Cache:
     )
 
     def _get_exact_cache_caller_partition(self, kwargs: dict) -> Optional[str]:
-        """Return a server-authenticated partition for exact response caching.
-
-        The proxy stores ``user_api_key_auth`` in ``litellm_metadata`` after
-        authentication.  We deliberately do not derive this partition from
-        client-controlled ``metadata.user_api_key_*`` fields: a caller must
-        present the server-side auth object and a virtual-key marker.  Direct
-        LiteLLM library calls without proxy auth retain the historical shared
-        cache behavior.
-        """
+        """None preserves SDK behavior; an empty partition disables exact caching."""
         if self._is_semantic_cache():
             return None
-
-        metadata_buckets = (
-            kwargs.get("litellm_metadata"),
-            kwargs.get("metadata"),
-            (kwargs.get("litellm_params") or {}).get("metadata"),
-        )
+        params = kwargs.get("litellm_params") or {}
+        partition = None
         auth = None
-        for bucket in metadata_buckets:
-            if isinstance(bucket, dict) and bucket.get("user_api_key_auth") is not None:
-                auth = bucket["user_api_key_auth"]
-                break
-        if auth is None or not bool(getattr(auth, "via_virtual_key", False)):
+        proxy = False
+        for source in (kwargs, params):
+            if not isinstance(source, dict):
+                continue
+            proxy |= source.get("proxy_server_request") is not None
+            for name in ("litellm_metadata", "metadata"):
+                bucket = source.get(name)
+                if not isinstance(bucket, dict):
+                    continue
+                if EXACT_CACHE_PARTITION_METADATA_KEY in bucket:
+                    value = bucket[EXACT_CACHE_PARTITION_METADATA_KEY]
+                    if not isinstance(value, str) or (partition is not None and partition != value):
+                        return EXACT_CACHE_NO_PARTITION
+                    partition = value
+                if auth is None:
+                    auth = bucket.get("user_api_key_auth")
+        if partition is not None:
+            return partition
+        if proxy:
+            return EXACT_CACHE_NO_PARTITION
+        if auth is None:
             return None
-
-        api_key = getattr(auth, "api_key", None)
-        if not isinstance(api_key, str) or not api_key:
-            return None
-        team_id = getattr(auth, "team_id", None) or "global"
-        org_id = getattr(auth, "org_id", None) or "orgless"
-        # api_key is already the proxy's stable hash/alias at this stage; hash
-        # the composite again so no credential-shaped value enters Redis keys.
-        partition_material = f"org:{org_id}|team:{team_id}|key:{api_key}"
-        return hashlib.sha256(partition_material.encode("utf-8")).hexdigest()[:32]
+        # Legacy internal calls may still carry the auth object without a stamp.
+        if not getattr(auth, "via_virtual_key", False) or not getattr(auth, "api_key", None):
+            return EXACT_CACHE_NO_PARTITION
+        return exact_key_partition(auth)
 
     @staticmethod
     def _scope_exact_cache_key(cache_key: str, partition: Optional[str]) -> str:
@@ -347,18 +360,9 @@ class Cache:
             return cache_key
         return f"{cache_key}:caller:{partition}"
 
-    def _get_stamped_exact_cache_partition(self, kwargs: dict) -> Optional[str]:
-        for bucket_name in ("litellm_metadata", "metadata"):
-            bucket = kwargs.get(bucket_name)
-            if isinstance(bucket, dict):
-                partition = bucket.get("user_api_key_exact_cache_partition")
-                if isinstance(partition, str):
-                    return partition
-        return None
-
     def _resolve_cache_key(self, kwargs: dict) -> Optional[str]:
-        partition = None if self._is_semantic_cache() else self._get_stamped_exact_cache_partition(kwargs)
-        if partition == "":
+        partition = self._get_exact_cache_caller_partition(kwargs)
+        if partition == EXACT_CACHE_NO_PARTITION:
             return None
         if "cache_key" in kwargs:
             cache_key = kwargs["cache_key"]
@@ -868,6 +872,15 @@ class Cache:
         quotient, remainder = divmod(total, num_items)
         return quotient + (1 if idx_in_result_data < remainder else 0)
 
+    def embedding_item_cache_key(self, kwargs: dict, item: Any) -> str:
+        # Never reuse a sibling's preset key or mutate shared batch metadata.
+        fields = {**kwargs, "input": item}
+        fields.pop("cache_key", None)
+        params = fields.get("litellm_params")
+        if isinstance(params, dict):
+            fields["litellm_params"] = {k: v for k, v in params.items() if k != "preset_cache_key"}
+        return self.get_cache_key(**fields)
+
     def add_embedding_response_to_cache(
         self,
         result: EmbeddingResponse,
@@ -875,8 +888,8 @@ class Cache:
         kwargs: dict,
         idx_in_result_data: int = 0,
     ) -> Tuple[str, dict, dict]:
-        preset_cache_key = self.get_cache_key(**{**kwargs, "input": input})
-        kwargs["cache_key"] = preset_cache_key
+        kwargs = kwargs.copy()
+        kwargs["cache_key"] = self.embedding_item_cache_key(kwargs, input)
         embedding_response = result.data[idx_in_result_data]
 
         # Extract per-item prompt_tokens + details from response usage
@@ -945,7 +958,7 @@ class Cache:
         If cache is default_on then this is True
         If cache is default_off then this is only true when user has opted in to use cache
         """
-        if not self._is_semantic_cache() and self._get_stamped_exact_cache_partition(kwargs) == "":
+        if self._get_exact_cache_caller_partition(kwargs) == EXACT_CACHE_NO_PARTITION:
             return False
         if self.mode == CacheMode.default_on:
             return True
@@ -959,6 +972,8 @@ class Cache:
         return False
 
     async def batch_cache_write(self, result, **kwargs):
+        if not self.should_use_cache(**kwargs):
+            return
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
         await self.cache.batch_cache_write(cache_key, cached_data, **kwargs)
 

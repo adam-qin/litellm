@@ -24,7 +24,12 @@ from typing import Any
 from redis import Redis
 from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search.field import TagField, VectorField
-from redis.commands.search.index_definition import IndexDefinition, IndexType
+try:
+    from redis.commands.search.index_definition import IndexDefinition, IndexType
+except ModuleNotFoundError as exc:
+    if exc.name != "redis.commands.search.index_definition":
+        raise
+    from redis.commands.search.indexDefinition import IndexDefinition, IndexType  # redis-py 5.x
 from redis.commands.search.query import Query
 
 from litellm._logging import print_verbose

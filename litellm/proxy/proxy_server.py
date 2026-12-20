@@ -220,6 +220,7 @@ import litellm._redis
 from litellm import Router
 from litellm._logging import verbose_proxy_logger, verbose_router_logger
 from litellm.caching.caching import DualCache, RedisCache
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.constants import (
     _REALTIME_BODY_CACHE_SIZE,
@@ -3891,6 +3892,7 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.config: Dict[str, Any] = {}
+        self.exact_cache_scope = ExactCacheScope.KEY
         self._last_semantic_filter_config: Optional[Dict[str, Any]] = None
         self._last_hashicorp_vault_config: Optional[Dict[str, Any]] = None
         self.worker_registry: List["WorkerRegistryEntry"] = []
@@ -4180,7 +4182,10 @@ class ProxyConfig:
         if "default_redis_ttl" in cache_params:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
-        litellm.cache = Cache(**cache_params)
+        backend_params = cache_params.copy()
+        scope = ExactCacheScope(backend_params.pop(EXACT_CACHE_SCOPE_PARAM, ExactCacheScope.KEY))
+        litellm.cache = Cache(**backend_params)
+        self.exact_cache_scope = scope
 
         resolved_usage_cache = redis_usage_cache
         cache_backend = litellm.cache.cache if litellm.cache is not None else None
@@ -4483,7 +4488,7 @@ class ProxyConfig:
 
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
-                    if (cache_type == "redis" or cache_type == "redis-semantic") and len(cache_params.keys()) == 0:
+                    if (cache_type == "redis" or cache_type == "redis-semantic") and not (cache_params.keys() - {EXACT_CACHE_SCOPE_PARAM}):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
                         cache_password = None

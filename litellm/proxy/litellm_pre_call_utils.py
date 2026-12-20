@@ -15,8 +15,8 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm.constants import (
-    EXACT_CACHE_NO_PARTITION,
     EXACT_CACHE_PARTITION_METADATA_KEY,
+    UI_SESSION_TOKEN_TEAM_ID,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -45,6 +45,7 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.http_parsing_utils import _safe_get_request_headers
+from litellm.types.caching import ExactCacheScope
 
 # Cache special headers as a frozenset for O(1) lookup performance
 _SPECIAL_HEADERS_CACHE = frozenset(v.value.lower() for v in SpecialHeaders._member_map_.values())
@@ -60,8 +61,8 @@ _SESSION_ID_VALUE_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
-    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
+def _team_cache_partition(auth: UserAPIKeyAuth) -> str:
+    return hashlib.sha256(json.dumps(("team", auth.org_id, auth.team_id)).encode()).hexdigest()
 
 
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:
@@ -1051,6 +1052,15 @@ class LiteLLMProxyRequestSetup:
         return user_api_key_logged_metadata
 
     @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        from litellm.caching.caching import exact_key_partition
+
+        team = user_api_key_dict.team_id
+        if scope == ExactCacheScope.TEAM and isinstance(team, str) and team.strip() and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _team_cache_partition(user_api_key_dict)
+        return exact_key_partition(user_api_key_dict)
+
+    @staticmethod
     def add_user_api_key_auth_to_request_metadata(
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
@@ -1467,6 +1477,10 @@ async def add_litellm_data_to_request(
         data=data, headers=_headers, user_api_key_dict=user_api_key_dict
     )
 
+    # Capture authenticated identity before header mappings can replace user_id.
+    exact_cache_partition = LiteLLMProxyRequestSetup.get_exact_cache_partition(
+        user_api_key_dict, getattr(proxy_config, "exact_cache_scope", ExactCacheScope.KEY)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -1612,20 +1626,7 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         _metadata_variable_name=_metadata_variable_name,
     )
-    # Stamp exact-cache scope only from proxy-validated identity.  A request
-    # without a stable virtual-key identity gets an explicit empty marker so
-    # cache reads/writes are withheld instead of falling into a shared bucket.
-    stampable_key = _stampable_key_hash(user_api_key_dict)
-    if stampable_key is None:
-        exact_cache_partition = EXACT_CACHE_NO_PARTITION
-    else:
-        exact_cache_partition = _exact_cache_partition_digest(
-            (
-                getattr(user_api_key_dict, "org_id", None),
-                getattr(user_api_key_dict, "team_id", None),
-                stampable_key,
-            )
-        )
+    # Stamp after both client metadata buckets have been sanitized.
     data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = exact_cache_partition
     data[_metadata_variable_name]["litellm_api_version"] = version
 

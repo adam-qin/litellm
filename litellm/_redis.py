@@ -36,7 +36,8 @@ AZURE_REDIS_SCOPE = "https://redis.azure.com/.default"
 
 
 def _get_redis_kwargs():
-    arg_spec = inspect.getfullargspec(redis.Redis)
+    # redis-py 6 decorates __init__; inspect the wrapped constructor, not *args/**kwargs.
+    arg_spec = inspect.getfullargspec(inspect.unwrap(redis.Redis.__init__))
 
     # Only allow primitive arguments
     exclude_args = {
