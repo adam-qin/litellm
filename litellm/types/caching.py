@@ -17,6 +17,14 @@ class LiteLLMCacheType(str, Enum):
     GCS = "gcs"
 
 
+class ExactCacheScope(str, Enum):
+    KEY = "key"
+    TEAM = "team"
+
+
+EXACT_CACHE_SCOPE_PARAM = "exact_cache_scope"
+
+
 CachingSupportedCallTypes = Literal[
     "completion",
     "acompletion",

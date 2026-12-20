@@ -34,10 +34,11 @@ import MCPToolArgumentsForm, { MCPToolArgumentsFormRef } from "@/components/mcp_
 import { MCPServer } from "@/components/mcp_tools/types";
 import { ByokCredentialModal } from "@/components/mcp_tools/ByokCredentialModal";
 import NotificationsManager from "@/components/molecules/notifications_manager";
-import { callMCPTool, fetchMCPServers, fetchMCPToolsets, listMCPTools } from "@/components/networking";
+import { callMCPTool, fetchMCPServers, fetchMCPToolsets, listMCPTools, teamInfoCall } from "@/components/networking";
 import { MCPToolset } from "@/components/mcp_tools/types";
 import TagSelector from "@/components/tag_management/TagSelector";
 import VectorStoreSelector from "@/components/vector_store_management/VectorStoreSelector";
+import TeamDropdown from "@/components/common_components/team_dropdown";
 import { makeA2ASendMessageRequest } from "../../llm_calls/a2a_send_message";
 import { makeAnthropicMessagesRequest } from "../../llm_calls/anthropic_messages";
 import { makeOpenAIAudioSpeechRequest } from "../../llm_calls/audio_speech";
@@ -189,6 +190,9 @@ const ChatUI: React.FC<ChatUIProps> = ({
   );
   const [inputMessage, setInputMessage] = useState("");
   const [selectedModel, setSelectedModel] = useState<string | undefined>(simplified ? fixedModel : undefined);
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(() =>
+    simplified ? "" : sessionStorage.getItem("playgroundSelectedTeamId") || "",
+  );
   const [showCustomModelInput, setShowCustomModelInput] = useState<boolean>(false);
   const [modelInfo, setModelInfo] = useState<ModelGroup[]>([]);
   const [agentInfo, setAgentInfo] = useState<Agent[]>([]);
@@ -286,6 +290,23 @@ const ChatUI: React.FC<ChatUIProps> = ({
       setIsLoadingMCPServers(false);
     }
   };
+
+  // A persisted selection can outlive the user's membership. Validate it with
+  // the exact team endpoint instead of the paginated dropdown result.
+  useEffect(() => {
+    if (!selectedTeamId || !accessToken || simplified) return;
+
+    let cancelled = false;
+    teamInfoCall(accessToken, selectedTeamId).catch(() => {
+      if (!cancelled) {
+        setSelectedTeamId("");
+        sessionStorage.removeItem("playgroundSelectedTeamId");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [accessToken, selectedTeamId, simplified]);
 
   // When simplified, keep selectedModel and endpointType in sync with fixedModel / chat-only
   useEffect(() => {
@@ -771,6 +792,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             handleMCPEvent,
             mockTestFallbacks,
             mcpToolsets,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.IMAGE) {
           // For image generation
@@ -782,6 +804,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             selectedTags,
             signal,
             customProxyBaseUrl || undefined,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.SPEECH) {
           // For audio speech
@@ -796,6 +819,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             undefined, // responseFormat
             undefined, // speed
             customProxyBaseUrl || undefined,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.IMAGE_EDITS) {
           // For image edits
@@ -809,6 +833,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
               selectedTags,
               signal,
               customProxyBaseUrl || undefined,
+              selectedTeamId || undefined,
             );
           }
         } else if (endpointType === EndpointType.RESPONSES) {
@@ -852,6 +877,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             mcpServers,
             mcpServerToolRestrictions,
             mcpToolsets,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.ANTHROPIC_MESSAGES) {
           const apiChatHistory = [
@@ -880,6 +906,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             mcpServers,
             mcpServerToolRestrictions,
             mcpToolsets,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.EMBEDDINGS) {
           await makeOpenAIEmbeddingsRequest(
@@ -889,6 +916,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
             effectiveApiKey,
             selectedTags,
             customProxyBaseUrl || undefined,
+            selectedTeamId || undefined,
           );
         } else if (endpointType === EndpointType.TRANSCRIPTION) {
           // For audio transcriptions
@@ -905,6 +933,7 @@ const ChatUI: React.FC<ChatUIProps> = ({
               undefined, // responseFormat
               undefined, // temperature
               customProxyBaseUrl || undefined,
+              selectedTeamId || undefined,
             );
           }
         } else if (endpointType === EndpointType.INTERACTIONS) {
@@ -916,6 +945,8 @@ const ChatUI: React.FC<ChatUIProps> = ({
             selectedTags,
             signal,
             customProxyBaseUrl || undefined,
+            undefined, // previousInteractionId
+            selectedTeamId || undefined,
           );
         }
       }
@@ -1176,6 +1207,28 @@ const ChatUI: React.FC<ChatUIProps> = ({
                     onToggleSessionManagement={handleToggleSessionManagement}
                   />
                 </div>
+
+                {!simplified && (
+                  <div>
+                    <Text className="font-medium block mb-2 text-gray-700 flex items-center">
+                      <UserOutlined className="mr-2" /> Team Context
+                    </Text>
+                    <TeamDropdown
+                      value={selectedTeamId || undefined}
+                      onChange={(teamId) => {
+                        setSelectedTeamId(teamId);
+                        if (teamId) {
+                          sessionStorage.setItem("playgroundSelectedTeamId", teamId);
+                        } else {
+                          sessionStorage.removeItem("playgroundSelectedTeamId");
+                        }
+                      }}
+                    />
+                    <Text className="text-xs text-gray-500 mt-1 block">
+                      Requests use the selected team&apos;s model permissions and routing.
+                    </Text>
+                  </div>
+                )}
 
                 {/* Model Selector - shown when NOT using A2A Agents or MCP direct mode */}
                 {endpointType !== EndpointType.A2A_AGENTS && endpointType !== EndpointType.MCP && (

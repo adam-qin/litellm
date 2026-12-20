@@ -3036,6 +3036,72 @@ def _resolve_key_models_for_auth_check(valid_token: UserAPIKeyAuth) -> List[str]
     return models
 
 
+def _router_deployments_for_scope_check(
+    model: Union[str, List[str]],
+    llm_router: Optional[Router],
+    team_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Resolve the same team-scoped deployment candidates used by the Router."""
+    if llm_router is None:
+        return []
+    model_names = model if isinstance(model, list) else [model]
+    deployments: List[Dict[str, Any]] = []
+    for model_name in model_names:
+        if llm_router.has_model_id(model_name):
+            deployment = llm_router.get_deployment(model_id=model_name)
+            if deployment is not None:
+                deployments.append(deployment.model_dump(exclude_none=True))
+            continue
+        deployments.extend(
+            llm_router.get_model_list(model_name=model_name, team_id=team_id) or []
+        )
+    return deployments
+
+
+def _enforce_team_model_scope(
+    model: Union[str, List[str]],
+    team_object: Optional[LiteLLM_TeamTable],
+    llm_router: Optional[Router],
+    allow_teamless_admin_global: bool = False,
+) -> None:
+    """Apply XHub ownership scope before allowlists or access groups."""
+    from litellm.proxy.auth.model_scope import (
+        MODEL_SCOPE_GLOBAL,
+        MODEL_SCOPE_ORGLESS_PROXY_TEAM,
+        get_model_scope,
+        team_can_use_model_info,
+    )
+
+    deployments = _router_deployments_for_scope_check(
+        model=model,
+        llm_router=llm_router,
+        team_id=team_object.team_id if team_object is not None else None,
+    )
+    scoped_deployments = [
+        deployment for deployment in deployments if get_model_scope(deployment.get("model_info", {})) is not None
+    ]
+    if not scoped_deployments:
+        return
+    if allow_teamless_admin_global and team_object is None and all(
+        get_model_scope(deployment.get("model_info", {}))
+        in (MODEL_SCOPE_GLOBAL, MODEL_SCOPE_ORGLESS_PROXY_TEAM)
+        and not (deployment.get("model_info") or {}).get("team_id")
+        for deployment in scoped_deployments
+    ):
+        return
+    if team_object is not None and any(
+        team_can_use_model_info(deployment.get("model_info", {}), team_object)
+        for deployment in scoped_deployments
+    ):
+        return
+    raise ProxyException(
+        message="Team is outside the model ownership scope.",
+        type=ProxyErrorTypes.team_model_access_denied,
+        param="model",
+        code=status.HTTP_403_FORBIDDEN,
+    )
+
+
 async def can_key_call_model(
     model: Union[str, List[str]],
     llm_model_list: Optional[list],
@@ -3125,9 +3191,49 @@ async def can_key_call_resolved_model(
                 blocked=valid_token.team_blocked,
                 team_alias=valid_token.team_alias,
                 metadata=valid_token.team_metadata,
+                organization_id=valid_token.team_organization_id,
                 object_permission_id=valid_token.team_object_permission_id,
                 object_permission=valid_token.team_object_permission,
             )
+
+    # A Proxy Admin API key is a management credential, not an implicit
+    # inference credential for a team-owned deployment. A team context is
+    # required, after which the ordinary team/member/key checks still apply.
+    if (
+        valid_token.user_role == LitellmUserRoles.PROXY_ADMIN
+        and valid_token.team_id is None
+    ):
+        from litellm.proxy.auth.model_scope import (
+            MODEL_SCOPE_TEAM_ONLY,
+            get_model_scope,
+        )
+
+        requested_deployments = _router_deployments_for_scope_check(
+            model=model,
+            llm_router=llm_router,
+            team_id=None,
+        )
+        if any(
+            get_model_scope(deployment.get("model_info", {}))
+            == MODEL_SCOPE_TEAM_ONLY
+            for deployment in requested_deployments
+        ):
+            raise ProxyException(
+                message="Proxy Admin API keys require a team context to call team-owned models.",
+                type=ProxyErrorTypes.team_model_access_denied,
+                param="model",
+                code=status.HTTP_403_FORBIDDEN,
+            )
+
+    _enforce_team_model_scope(
+        model=model,
+        team_object=team_object,
+        llm_router=llm_router,
+        allow_teamless_admin_global=(
+            valid_token.user_role == LitellmUserRoles.PROXY_ADMIN
+            and valid_token.team_id is None
+        ),
+    )
 
     if team_object is not None:
         try:
@@ -3202,9 +3308,39 @@ async def can_team_access_model(
     """
     Returns True if the team can access a specific model.
 
-    1. First checks native team-level model permissions (current implementation)
-    2. If not allowed natively, falls back to access_group_ids on the team
+    1. Enforces immutable XHub ownership scope.
+    2. Checks native team-level model permissions.
+    3. If not allowed natively, falls back to access_group_ids on the team.
     """
+    _enforce_team_model_scope(
+        model=model,
+        team_object=team_object,
+        llm_router=llm_router,
+    )
+    # Unbound models are globally eligible under A1. They still pass through
+    # the normal key, team, project, and member restrictions below. Legacy
+    # orgless_proxy_team rows are also unbound global models after A1.
+    from litellm.proxy.auth.model_scope import (
+        MODEL_SCOPE_GLOBAL,
+        MODEL_SCOPE_ORGLESS_PROXY_TEAM,
+        get_model_scope,
+    )
+
+    if team_object is not None:
+        requested_models = model if isinstance(model, list) else [model]
+        if requested_models and all(
+            any(
+                get_model_scope(deployment.get("model_info", {}))
+                in (MODEL_SCOPE_GLOBAL, MODEL_SCOPE_ORGLESS_PROXY_TEAM)
+                for deployment in _router_deployments_for_scope_check(
+                    model=name,
+                    llm_router=llm_router,
+                    team_id=team_object.team_id,
+                )
+            )
+            for name in requested_models
+        ):
+            return True
     try:
         return _can_object_call_model(
             model=model,

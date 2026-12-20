@@ -718,11 +718,13 @@ class LLMCachingHandler:
                 raise ValueError("input must be a string or a list")
             tasks = []
             for idx, i in enumerate(new_kwargs["input"]):
-                preset_cache_key = litellm.cache.get_cache_key(**{**new_kwargs, "input": i})
+                preset_cache_key = litellm.cache.embedding_item_cache_key(new_kwargs, i)
                 tasks.append(
                     litellm.cache.async_get_cache(
                         cache_key=preset_cache_key,
                         dynamic_cache_object=self.dual_cache,
+                        **{k: new_kwargs[k] for k in ("metadata", "litellm_metadata", "litellm_params",
+                                                      "proxy_server_request", "cache") if k in new_kwargs},
                     )
                 )
             cached_result = await asyncio.gather(*tasks)

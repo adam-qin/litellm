@@ -56,6 +56,11 @@ vi.mock("@/app/(dashboard)/hooks/models/useModelCostMap", () => ({
   useModelCostMap: (...args: any[]) => mockUseModelCostMap(...args),
 }));
 
+const mockUseTeams = vi.fn();
+vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({
+  useTeams: (...args: any[]) => mockUseTeams(...args),
+}));
+
 const mockNotificationsManager = vi.mocked(NotificationsManager);
 const mockModelInfoV1Call = vi.mocked(networking.modelInfoV1Call);
 const mockCredentialGetCall = vi.mocked(networking.credentialGetCall);
@@ -127,6 +132,12 @@ describe("ModelInfoView", () => {
 
     mockUseModelCostMap.mockReturnValue({
       data: {},
+      isLoading: false,
+      error: null,
+    });
+
+    mockUseTeams.mockReturnValue({
+      data: [],
       isLoading: false,
       error: null,
     });
@@ -377,6 +388,72 @@ describe("ModelInfoView", () => {
     });
   });
 
+  it("lets a Team Admin edit a model owned by their team even if they did not create it", async () => {
+    const teamModelData = {
+      ...defaultModelData,
+      model_info: {
+        ...defaultModelData.model_info,
+        created_by: "someone-else",
+        team_id: "team-1",
+      },
+    };
+    mockUseModelsInfo.mockReturnValue({
+      data: { data: [teamModelData] },
+      isLoading: false,
+      error: null,
+    });
+    mockUseTeams.mockReturnValue({
+      data: [
+        {
+          team_id: "team-1",
+          team_alias: "Engineering",
+          members_with_roles: [{ user_id: "123", role: "admin" }],
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+
+    render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} userRole="Internal User" />, { wrapper });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /edit settings/i })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /delete model/i })).toBeEnabled();
+    });
+  });
+
+  it("does not let a Team Admin of a different team edit the model", async () => {
+    const teamModelData = {
+      ...defaultModelData,
+      model_info: {
+        ...defaultModelData.model_info,
+        created_by: "someone-else",
+        team_id: "team-1",
+      },
+    };
+    mockUseModelsInfo.mockReturnValue({
+      data: { data: [teamModelData] },
+      isLoading: false,
+      error: null,
+    });
+    mockUseTeams.mockReturnValue({
+      data: [
+        {
+          team_id: "team-2",
+          team_alias: "Other",
+          members_with_roles: [{ user_id: "123", role: "admin" }],
+        },
+      ],
+      isLoading: false,
+      error: null,
+    });
+
+    render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} userRole="Internal User" />, { wrapper });
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /edit settings/i })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /delete model/i })).toBeDisabled();
+    });
+  });
+
   it("should display overview and raw JSON tabs", async () => {
     render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} />, { wrapper });
     await waitFor(() => {
@@ -524,6 +601,47 @@ describe("ModelInfoView", () => {
       expect(mockNotificationsManager.success).toHaveBeenCalledWith("Model settings updated successfully");
       expect(mockOnModelUpdate).toHaveBeenCalled();
     });
+  });
+
+  it("sends team_id null when the user clears the team association", async () => {
+    // Regression: clearing TeamDropdown used to set team_id: undefined, which
+    // JSON.stringify dropped. The backend then treated the PATCH as "leave the
+    // current team association unchanged".
+    const teamBoundModel = {
+      ...defaultModelData,
+      model_info: {
+        ...defaultModelData.model_info,
+        team_id: "team-1",
+        team_public_model_name: "GPT-4",
+      },
+    };
+    mockUseModelsInfo.mockReturnValue({
+      data: { data: [teamBoundModel] },
+      isLoading: false,
+      error: null,
+    });
+
+    const user = userEvent.setup();
+    render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} />, { wrapper });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /edit settings/i })).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole("button", { name: /edit settings/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("team-dropdown")).toBeInTheDocument();
+    });
+    await user.selectOptions(screen.getByTestId("team-dropdown"), "");
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(mockModelPatchUpdateCall).toHaveBeenCalled();
+    });
+
+    const updatePayload = mockModelPatchUpdateCall.mock.calls[0][1];
+    expect(updatePayload.model_info.team_id).toBeNull();
+    expect(JSON.parse(JSON.stringify(updatePayload)).model_info).toHaveProperty("team_id", null);
   });
 
   it("should display tags section", async () => {

@@ -60,6 +60,10 @@ from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
     encrypt_callback_vars,
 )
+from litellm.proxy.common_utils.config_sync_pubsub import (
+    coordination_redis_cache,
+    publish_config_change,
+)
 from litellm.proxy.common_utils.rbac_utils import check_org_admin_can_generate_keys
 from litellm.proxy.common_utils.timezone_utils import get_budget_reset_time
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -132,13 +136,66 @@ from litellm.types.utils import (
 )
 
 
-def _is_vault_only_key_delivery(user_api_key_dict: UserAPIKeyAuth) -> bool:
+# XHub: a caller that owns the virtual-key secret lifecycle elsewhere (for
+# example a portal writing a per-user KV path) can ask the proxy to return the
+# plaintext key instead of storing it. This bypasses Vault-only delivery, so it
+# is gated on the caller role AND an explicit deployment opt-in.
+XHUB_SKIP_VAULT_STORAGE_ENV_VAR = "XHUB_ALLOW_SKIP_VAULT_STORAGE"
+
+
+def _xhub_skip_vault_storage_enabled() -> bool:
+    """Return True when this deployment allows callers to skip Vault storage."""
+    return (
+        os.getenv(XHUB_SKIP_VAULT_STORAGE_ENV_VAR, "false").strip().lower()
+        in ("true", "1", "yes", "on")
+    )
+
+
+def _resolve_skip_vault_storage(
+    data: Any,
+    user_api_key_dict: UserAPIKeyAuth,
+    litellm_changed_by: Optional[str] = None,
+) -> bool:
+    """Validate, audit and confirm an explicit request to skip Vault storage."""
+    if getattr(data, "xhub_skip_vault_storage", False) is not True:
+        return False
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "xhub_skip_vault_storage is restricted to Proxy Admins."},
+        )
+    if not _xhub_skip_vault_storage_enabled():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": (
+                    "xhub_skip_vault_storage is disabled on this deployment. Set "
+                    f"{XHUB_SKIP_VAULT_STORAGE_ENV_VAR}=true to allow it."
+                )
+            },
+        )
+    verbose_proxy_logger.warning(
+        "XHub virtual-key storage skipped: key_alias=%s user_id=%s changed_by=%s",
+        getattr(data, "key_alias", None),
+        getattr(user_api_key_dict, "user_id", None),
+        litellm_changed_by,
+    )
+    return True
+
+
+def _is_vault_only_key_delivery(
+    user_api_key_dict: UserAPIKeyAuth,
+    *,
+    skip_vault_storage: bool = False,
+) -> bool:
     """Return whether this caller must use opaque, Vault-only key delivery.
 
     This is deliberately restricted to Proxy Admins using the HashiCorp Vault
     backend with virtual-key storage enabled. Other secret-manager backends and
     non-admin callers retain the existing response behavior.
     """
+    if skip_vault_storage:
+        return False
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
         return False
     if litellm._key_management_system != KeyManagementSystem.HASHICORP_VAULT:
@@ -786,7 +843,15 @@ async def _common_key_generation_helper(
         premium_user=premium_user,
     )
 
-    vault_only_delivery = _is_vault_only_key_delivery(user_api_key_dict)
+    skip_vault_storage = _resolve_skip_vault_storage(
+        data=data,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+    )
+
+    vault_only_delivery = _is_vault_only_key_delivery(
+        user_api_key_dict, skip_vault_storage=skip_vault_storage
+    )
     if vault_only_delivery and data.key is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -947,7 +1012,11 @@ async def _common_key_generation_helper(
             )
             delattr(data, field)
 
-    vault_only_delivery = _is_vault_only_key_delivery(user_api_key_dict)
+    # Re-evaluated here (same value as above) so the flag stays in sync with the
+    # caller's skip request after the default key params were merged.
+    vault_only_delivery = _is_vault_only_key_delivery(
+        user_api_key_dict, skip_vault_storage=skip_vault_storage
+    )
     if vault_only_delivery and data.key is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -957,6 +1026,8 @@ async def _common_key_generation_helper(
         )
 
     data_json = data.model_dump(exclude_unset=True, exclude_none=True)  # type: ignore
+    # Control flag for this request only; never persisted on the key row.
+    data_json.pop("xhub_skip_vault_storage", None)
 
     # Fail closed while the newly generated plaintext key is being persisted to
     # Vault. The original blocked value is restored only after Vault succeeds.
@@ -994,13 +1065,9 @@ async def _common_key_generation_helper(
         data_json["created_by"] = user_api_key_dict.user_id
         data_json["updated_by"] = user_api_key_dict.user_id
 
-    # Set tags on the new key
+    # Set tags on the new key. Tags are available on community deployments;
+    # other premium metadata fields remain gated in their respective paths.
     if "tags" in data_json:
-        from litellm.proxy.proxy_server import premium_user
-
-        if premium_user is not True and data_json["tags"] is not None:
-            raise ValueError(f"Only premium users can add tags to keys. {CommonProxyErrors.not_premium_user.value}")
-
         _metadata = data_json.get("metadata")
         if not _metadata:
             data_json["metadata"] = {"tags": data_json["tags"]}
@@ -1952,10 +2019,13 @@ def prepare_metadata_fields(data: BaseModel, non_default_values: dict, existing_
                 else:
                     casted_metadata[k] = v
             if k in LiteLLM_ManagementEndpoint_MetadataFields_Premium:
-                from litellm.proxy.utils import _premium_user_check
+                # Key tags are community-supported; keep all other premium
+                # metadata behind the existing Enterprise license check.
+                if k != "tags":
+                    from litellm.proxy.utils import _premium_user_check
 
-                if v:
-                    _premium_user_check(k)
+                    if v:
+                        _premium_user_check(k)
                 casted_metadata[k] = v
 
     except Exception as e:
@@ -1975,6 +2045,7 @@ async def prepare_key_update_data(
     data_json.pop("key", None)
     data_json.pop("new_key", None)
     data_json.pop("grace_period", None)  # Request-only param, not a DB column
+    data_json.pop("xhub_skip_vault_storage", None)  # Request-only control flag
     if (
         data.metadata is not None
         and data.metadata.get("service_account_id") is not None
@@ -2359,10 +2430,6 @@ async def _validate_update_key_data(
         allowed_routes=data.allowed_routes,
         user_api_key_dict=user_api_key_dict,
         allowed_routes_was_provided="allowed_routes" in data.model_fields_set,
-    )
-    _check_passthrough_routes_caller_permission(
-        data=data,
-        user_api_key_dict=user_api_key_dict,
     )
     _check_permissions_caller_permission(
         data=data,
@@ -3107,10 +3174,6 @@ async def bulk_update_team_keys(
             existing_key_row=auth_anchor,
             user_api_key_cache=user_api_key_cache,
         )
-
-    # Block metadata.allowed_passthrough_routes for non-admins — the runtime
-    # route checker reads it from key/team metadata to grant passthrough.
-    _check_passthrough_routes_caller_permission(data=data.update_fields, user_api_key_dict=user_api_key_dict)
 
     if not requested_tokens:
         raise HTTPException(
@@ -4276,6 +4339,7 @@ async def _rotate_master_key(
             await tx.litellm_proxymodeltable.create_many(
                 data=new_models,
             )
+        await publish_config_change(redis_cache=coordination_redis_cache(), object_type="litellm_proxymodeltable")
     # 3. process config table
     try:
         config = await ConfigRepository(prisma_client).table.find_many()
@@ -4591,7 +4655,14 @@ async def _execute_virtual_key_regeneration(
                 prisma_client=prisma_client,
             )
 
-    vault_only_delivery = _is_vault_only_key_delivery(user_api_key_dict)
+    skip_vault_storage = _resolve_skip_vault_storage(
+        data=data,
+        user_api_key_dict=user_api_key_dict,
+        litellm_changed_by=litellm_changed_by,
+    )
+    vault_only_delivery = _is_vault_only_key_delivery(
+        user_api_key_dict, skip_vault_storage=skip_vault_storage
+    )
     new_token = await get_new_token(data=data, vault_only_delivery=vault_only_delivery)
     new_token_hash = hash_token(new_token)
     new_token_key_name = abbreviate_api_key(api_key=new_token)
@@ -4608,13 +4679,22 @@ async def _execute_virtual_key_regeneration(
             _validate_key_alias_format(key_alias=new_key_alias)
         verbose_proxy_logger.debug("non_default_values: %s", non_default_values)
     update_data.update(non_default_values)
+    # Control flag for this request only; never persisted on the key row.
+    update_data.pop("xhub_skip_vault_storage", None)
     update_data = prisma_client.jsonify_object(data=update_data)
 
     vault_secret_name: Optional[str] = None
-    if vault_only_delivery:
-        # Rotate Vault before changing the DB token. If Vault is unavailable,
-        # the old DB key remains the only active credential and the endpoint
-        # returns 503 without publishing an unusable new key.
+    # When virtual-key storage is enabled, rotate the secret synchronously for
+    # every regenerate (manual and scheduled), not only Vault-only delivery.
+    # This prevents the DB from publishing a new token while Vault still holds
+    # the old value. The helper is a no-op when virtual-key storage is disabled.
+    # Callers that opted out with `xhub_skip_vault_storage` own the plaintext
+    # themselves and must not get a second copy written here.
+    if (
+        not skip_vault_storage
+        and litellm._key_management_settings is not None
+        and litellm._key_management_settings.store_virtual_keys is True
+    ):
         vault_secret_name = await KeyManagementEventHooks._rotate_virtual_key_in_secret_manager(
             current_secret_name=key_in_db.key_alias or f"virtual-key-{hashed_api_key}",
             new_secret_name=(
@@ -4669,6 +4749,7 @@ async def _execute_virtual_key_regeneration(
             response=response,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
+            secret_manager_already_rotated=(vault_secret_name is not None),
         )
     )
     return response
@@ -4743,7 +4824,9 @@ async def regenerate_key_fn(
     }'
     ```
 
-    Note: This is an Enterprise feature. It requires a premium license to use.
+    Regeneration is available on community deployments. Resource-level
+    ownership, organization/team scope, master-key validation, and Vault-only
+    delivery checks are still enforced.
     """
     try:
         from litellm.proxy.proxy_server import (
@@ -4796,12 +4879,9 @@ async def regenerate_key_fn(
             and _is_master_key(api_key=regenerate_target_key, _master_key=master_key)
         )
 
-        if (
-            premium_user is not True and not is_master_key_regeneration
-        ):  # allow master key regeneration for non-premium users
-            raise ValueError(
-                f"Regenerating Virtual Keys is an Enterprise feature, {CommonProxyErrors.not_premium_user.value}"
-            )
+        # Regeneration is available on community deployments. Resource-level
+        # ownership, team/org scope, master-key validation, and Vault-only
+        # delivery checks below remain mandatory.
 
         # Check if key exists, raise exception if key is not in the DB
         key = data.key if data and data.key else key

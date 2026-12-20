@@ -31,6 +31,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.repositories.table_repositories import ConfigOverridesRepository
+from litellm.secret_managers.hashicorp_secret_manager import (
+    XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR,
+    SecretManagerPremiumGateError,
+)
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.management_endpoints.config_overrides import (
     ConfigOverrideSettingsResponse,
@@ -133,7 +137,16 @@ HASHICORP_SENSITIVE_FIELDS: Set[str] = {
 HASHICORP_KEY_MANAGEMENT_FIELDS: Set[str] = {
     "store_virtual_keys",
     "prefix_for_stored_virtual_keys",
+    "access_mode",
 }
+
+# XHub deposits Virtual Keys in Vault; environment variables stay in the
+# environment. Reading every get_secret() from Vault 404s on each env var and
+# adds a Vault round trip per request, so the default is write-only.
+DEFAULT_HASHICORP_ACCESS_MODE = "write_only"
+
+# Non-secret settings kept as native JSON types in the DB record.
+HASHICORP_PLAINTEXT_FIELDS: Set[str] = {"store_virtual_keys", "access_mode"}
 
 _sensitive_masker = SensitiveDataMasker()
 
@@ -203,6 +216,27 @@ def _set_env_vars(config_data: Dict[str, Any]) -> None:
             os.environ.pop(env_var_name, None)
 
 
+def _is_premium_gate_error(error: Exception) -> bool:
+    """True when Vault init failed only because no Enterprise license is present.
+
+    Matches on the exception type first; the string check keeps the helper
+    correct when the error crosses a process/serialization boundary.
+    """
+    return isinstance(error, SecretManagerPremiumGateError) or (
+        "only available for premium users" in str(error)
+    )
+
+
+def _premium_gate_error_detail() -> str:
+    """Actionable guidance instead of dumping upstream's enterprise sales copy."""
+    return (
+        "Hashicorp Vault secret manager requires a LiteLLM Enterprise license. "
+        "Set LITELLM_LICENSE in the proxy environment, or for XHub self-hosted "
+        "deployments set "
+        f"{XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR}=true and restart the proxy."
+    )
+
+
 def _get_hashicorp_key_management_values() -> Dict[str, Any]:
     """Return the Virtual Key storage settings currently active on this pod."""
     settings = litellm._key_management_settings or KeyManagementSettings()
@@ -213,12 +247,19 @@ def _get_hashicorp_key_management_values() -> Dict[str, Any]:
 
 
 def _apply_hashicorp_key_management_settings(config_data: Mapping[str, Any]) -> None:
-    """Apply Vault-owned Virtual Key settings while preserving unrelated KMS options."""
+    """Apply Vault-owned Virtual Key settings while preserving unrelated KMS options.
+
+    Records saved before ``access_mode`` existed omit the field. Default those to
+    ``write_only`` so a pod reload of an existing Vault config does not fall back
+    to LiteLLM's ``read_only`` default and start probing environment variables.
+    """
     current_settings = litellm._key_management_settings or KeyManagementSettings()
     settings_data = current_settings.model_dump(exclude_none=False)
     for field in HASHICORP_KEY_MANAGEMENT_FIELDS:
         if field in config_data:
             settings_data[field] = config_data[field]
+    if "access_mode" not in config_data:
+        settings_data["access_mode"] = DEFAULT_HASHICORP_ACCESS_MODE
     litellm._key_management_settings = KeyManagementSettings(**settings_data)
 
 
@@ -228,6 +269,7 @@ def _reset_hashicorp_key_management_settings() -> None:
         {
             "store_virtual_keys": False,
             "prefix_for_stored_virtual_keys": "litellm/",
+            "access_mode": DEFAULT_HASHICORP_ACCESS_MODE,
         }
     )
 
@@ -302,7 +344,10 @@ async def update_hashicorp_vault_config(
             if field not in config_data and env_values.get(field):
                 config_data[field] = env_values[field]
         for field, value in current_key_management_values.items():
-            if field not in config_data:
+            # access_mode keeps XHub's write_only default rather than LiteLLM's
+            # read_only default: a fresh pod with no DB record has read_only in
+            # its live settings, but XHub must not probe Vault for env vars.
+            if field != "access_mode" and field not in config_data:
                 config_data[field] = value
 
     # Strip empty strings — they signal "clear this field". A cleared Virtual
@@ -310,6 +355,7 @@ async def update_hashicorp_vault_config(
     config_data = {k: v for k, v in config_data.items() if v != ""}
     config_data.setdefault("store_virtual_keys", False)
     config_data.setdefault("prefix_for_stored_virtual_keys", "litellm/")
+    config_data.setdefault("access_mode", DEFAULT_HASHICORP_ACCESS_MODE)
 
     # Validate that the config has enough fields to initialize
     has_vault_addr = bool(config_data.get("vault_addr"))
@@ -351,6 +397,11 @@ async def update_hashicorp_vault_config(
         litellm._key_management_settings = previous_key_management_settings
         proxy_config._last_hashicorp_vault_config = previous_cached_config
         verbose_proxy_logger.exception("Error reinitializing Hashicorp Vault secret manager: %s", str(e))
+        if _is_premium_gate_error(e):
+            raise HTTPException(
+                status_code=403,
+                detail=_premium_gate_error_detail(),
+            )
         raise HTTPException(
             status_code=500,
             detail=f"Failed to initialize secret manager: {e}",
@@ -359,17 +410,19 @@ async def update_hashicorp_vault_config(
     # Only persist to DB after successful init. If persistence fails, restore
     # the previous working client and settings so this pod does not diverge.
     try:
-        # Preserve the boolean type in the DB record. Connection strings and the
-        # Virtual Key prefix are encrypted, while store_virtual_keys remains a
-        # JSON boolean so partial updates and cross-pod reloads do not rely on
-        # string-to-boolean coercion.
+        # Preserve native JSON types for non-secret settings. Connection strings
+        # and the Virtual Key prefix are encrypted, while store_virtual_keys and
+        # access_mode stay plain so partial updates and cross-pod reloads do not
+        # rely on string coercion.
         values_to_encrypt = {
             key: value
             for key, value in config_data.items()
-            if key != "store_virtual_keys"
+            if key not in HASHICORP_PLAINTEXT_FIELDS
         }
         encrypted_data = proxy_config._encrypt_env_variables(values_to_encrypt)
-        encrypted_data["store_virtual_keys"] = config_data["store_virtual_keys"]
+        for field in HASHICORP_PLAINTEXT_FIELDS:
+            if field in config_data:
+                encrypted_data[field] = config_data[field]
         config_value = safe_dumps(encrypted_data)
         await ConfigOverridesRepository(prisma_client).table.upsert(
             where={"config_type": "hashicorp_vault"},
@@ -458,6 +511,7 @@ async def get_hashicorp_vault_config(
         # Decrypt then mask sensitive fields so plaintext secrets are never sent to the UI
         decrypted_data = proxy_config._decrypt_db_variables(config_data)
         masked_data = _mask_sensitive_fields(decrypted_data, HASHICORP_SENSITIVE_FIELDS)
+        masked_data.setdefault("access_mode", DEFAULT_HASHICORP_ACCESS_MODE)
 
         return ConfigOverrideSettingsResponse(
             config_type="hashicorp_vault",

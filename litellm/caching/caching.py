@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.constants import CACHED_STREAMING_CHUNK_DELAY
+from litellm.constants import CACHED_STREAMING_CHUNK_DELAY, EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.types.caching import *
 from litellm.types.utils import EmbeddingResponse, all_litellm_params
@@ -44,6 +44,21 @@ def print_verbose(print_statement):
             print(print_statement)  # noqa: T201
     except Exception:
         pass
+
+
+def exact_key_partition(auth: Any) -> str:
+    """Use authenticated identity only, never a header-mapped end user."""
+    key = getattr(auth, "api_key", None)
+    if getattr(auth, "is_session_token", False):
+        key = getattr(auth, "key_alias", None) or key
+    user = getattr(auth, "user_id", None)
+    email = getattr(auth, "user_email", None)
+    if not any(isinstance(value, str) and value.strip() for value in (key, user, email)):
+        return EXACT_CACHE_NO_PARTITION
+    identity = ("key", getattr(auth, "org_id", None), getattr(auth, "team_id", None), key, user, email)
+    if any(value is not None and not isinstance(value, str) for value in identity):
+        return EXACT_CACHE_NO_PARTITION
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class CacheMode(str, Enum):
@@ -305,6 +320,57 @@ class Cache:
         "user_api_key_org_id",
     )
 
+    def _get_exact_cache_caller_partition(self, kwargs: dict) -> Optional[str]:
+        """None preserves SDK behavior; an empty partition disables exact caching."""
+        if self._is_semantic_cache():
+            return None
+        params = kwargs.get("litellm_params") or {}
+        partition = None
+        auth = None
+        proxy = False
+        for source in (kwargs, params):
+            if not isinstance(source, dict):
+                continue
+            proxy |= source.get("proxy_server_request") is not None
+            for name in ("litellm_metadata", "metadata"):
+                bucket = source.get(name)
+                if not isinstance(bucket, dict):
+                    continue
+                if EXACT_CACHE_PARTITION_METADATA_KEY in bucket:
+                    value = bucket[EXACT_CACHE_PARTITION_METADATA_KEY]
+                    if not isinstance(value, str) or (partition is not None and partition != value):
+                        return EXACT_CACHE_NO_PARTITION
+                    partition = value
+                if auth is None:
+                    auth = bucket.get("user_api_key_auth")
+        if partition is not None:
+            return partition
+        if proxy:
+            return EXACT_CACHE_NO_PARTITION
+        if auth is None:
+            return None
+        # Legacy internal calls may still carry the auth object without a stamp.
+        if not getattr(auth, "via_virtual_key", False) or not getattr(auth, "api_key", None):
+            return EXACT_CACHE_NO_PARTITION
+        return exact_key_partition(auth)
+
+    @staticmethod
+    def _scope_exact_cache_key(cache_key: str, partition: Optional[str]) -> str:
+        if partition is None or cache_key.endswith(f":caller:{partition}"):
+            return cache_key
+        return f"{cache_key}:caller:{partition}"
+
+    def _resolve_cache_key(self, kwargs: dict) -> Optional[str]:
+        partition = self._get_exact_cache_caller_partition(kwargs)
+        if partition == EXACT_CACHE_NO_PARTITION:
+            return None
+        if "cache_key" in kwargs:
+            cache_key = kwargs["cache_key"]
+            if cache_key is None:
+                return None
+            return self._scope_exact_cache_key(str(cache_key), partition)
+        return self.get_cache_key(**kwargs)
+
     def _is_semantic_cache(self) -> bool:
         return self.type in (
             LiteLLMCacheType.REDIS_SEMANTIC,
@@ -341,8 +407,12 @@ class Cache:
 
         preset_cache_key = self._get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
-            verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
-            return preset_cache_key
+            scoped_preset_cache_key = self._scope_exact_cache_key(
+                preset_cache_key,
+                self._get_exact_cache_caller_partition(kwargs),
+            )
+            verbose_logger.debug("\nReturning preset cache key: %s", scoped_preset_cache_key)
+            return scoped_preset_cache_key
 
         combined_kwargs = ModelParamHelper._get_all_llm_api_params()
         litellm_param_kwargs = all_litellm_params
@@ -367,6 +437,10 @@ class Cache:
 
         hashed_cache_key = Cache._get_hashed_cache_key(cache_key)
         hashed_cache_key = self._add_namespace_to_cache_key(hashed_cache_key, **kwargs)
+        hashed_cache_key = self._scope_exact_cache_key(
+            hashed_cache_key,
+            self._get_exact_cache_caller_partition(kwargs),
+        )
         verbose_logger.debug(
             "\nCreated cache key: %s (source material length: %d)",
             hashed_cache_key,
@@ -582,10 +656,7 @@ class Cache:
         try:  # never block execution
             if self.should_use_cache(**kwargs) is not True:
                 return
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 cache_control_args: DynamicCacheControl = kwargs.get("cache", {})
                 max_age = cache_control_args.get("s-maxage") or cache_control_args.get("s-max-age") or float("inf")
@@ -614,10 +685,7 @@ class Cache:
             if self.should_use_cache(**kwargs) is not True:
                 return
 
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 cache_control_args = kwargs.get("cache", {})
                 max_age = cache_control_args.get("s-max-age", cache_control_args.get("s-maxage", float("inf")))
@@ -635,10 +703,7 @@ class Cache:
         Common implementation across sync + async add_cache functions
         """
         try:
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
                     result = result.model_dump_json()
@@ -807,6 +872,15 @@ class Cache:
         quotient, remainder = divmod(total, num_items)
         return quotient + (1 if idx_in_result_data < remainder else 0)
 
+    def embedding_item_cache_key(self, kwargs: dict, item: Any) -> str:
+        # Never reuse a sibling's preset key or mutate shared batch metadata.
+        fields = {**kwargs, "input": item}
+        fields.pop("cache_key", None)
+        params = fields.get("litellm_params")
+        if isinstance(params, dict):
+            fields["litellm_params"] = {k: v for k, v in params.items() if k != "preset_cache_key"}
+        return self.get_cache_key(**fields)
+
     def add_embedding_response_to_cache(
         self,
         result: EmbeddingResponse,
@@ -814,8 +888,8 @@ class Cache:
         kwargs: dict,
         idx_in_result_data: int = 0,
     ) -> Tuple[str, dict, dict]:
-        preset_cache_key = self.get_cache_key(**{**kwargs, "input": input})
-        kwargs["cache_key"] = preset_cache_key
+        kwargs = kwargs.copy()
+        kwargs["cache_key"] = self.embedding_item_cache_key(kwargs, input)
         embedding_response = result.data[idx_in_result_data]
 
         # Extract per-item prompt_tokens + details from response usage
@@ -884,6 +958,8 @@ class Cache:
         If cache is default_on then this is True
         If cache is default_off then this is only true when user has opted in to use cache
         """
+        if self._get_exact_cache_caller_partition(kwargs) == EXACT_CACHE_NO_PARTITION:
+            return False
         if self.mode == CacheMode.default_on:
             return True
 
@@ -896,6 +972,8 @@ class Cache:
         return False
 
     async def batch_cache_write(self, result, **kwargs):
+        if not self.should_use_cache(**kwargs):
+            return
         cache_key, cached_data, kwargs = self._add_cache_logic(result=result, **kwargs)
         await self.cache.batch_cache_write(cache_key, cached_data, **kwargs)
 

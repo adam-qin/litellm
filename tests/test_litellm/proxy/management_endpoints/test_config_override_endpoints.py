@@ -12,8 +12,14 @@ import litellm.proxy.proxy_server as ps
 from litellm.proxy._types import KeyManagementSystem, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.config_override_endpoints import (
     HASHICORP_ENV_VAR_MAPPING,
+    _apply_hashicorp_key_management_settings,
     _build_field_schema,
+    _is_premium_gate_error,
+    _reset_hashicorp_key_management_settings,
     _set_env_vars,
+)
+from litellm.secret_managers.hashicorp_secret_manager import (
+    SecretManagerPremiumGateError,
 )
 from litellm.proxy.proxy_server import app
 from litellm.types.proxy.management_endpoints.config_overrides import (
@@ -108,11 +114,15 @@ async def test_hashicorp_vault_crud_lifecycle(client, monkeypatch):
         assert data["vault_token"] == "enc_my-secret-vault-token"
         assert data["store_virtual_keys"] is True
         assert data["prefix_for_stored_virtual_keys"] == "enc_xhub/virtual-keys/"
+        # access_mode stays a plaintext (unencrypted) field and defaults to
+        # write_only, which keeps environment variables out of Vault lookups.
+        assert data["access_mode"] == "write_only"
         assert litellm._key_management_settings.store_virtual_keys is True
         assert (
             litellm._key_management_settings.prefix_for_stored_virtual_keys
             == "xhub/virtual-keys/"
         )
+        assert litellm._key_management_settings.access_mode == "write_only"
         mock_cfg.initialize_secret_manager.assert_called_with(
             key_management_system="hashicorp_vault"
         )
@@ -167,6 +177,7 @@ async def test_hashicorp_vault_crud_lifecycle(client, monkeypatch):
             "vault_token": "enc_tok",
             "store_virtual_keys": True,
             "prefix_for_stored_virtual_keys": "enc_xhub/virtual-keys/",
+            "access_mode": "write_only",
         }
 
         # 6. DELETE: clears everything
@@ -178,6 +189,7 @@ async def test_hashicorp_vault_crud_lifecycle(client, monkeypatch):
         assert litellm.secret_manager_client is None
         assert litellm._key_management_settings.store_virtual_keys is False
         assert litellm._key_management_settings.prefix_for_stored_virtual_keys == "litellm/"
+        assert litellm._key_management_settings.access_mode == "write_only"
 
         # 7. DELETE idempotent
         mock_db.delete = AsyncMock(
@@ -236,6 +248,112 @@ async def test_hashicorp_vault_crud_lifecycle(client, monkeypatch):
         litellm._key_management_system = old_kms
         litellm._key_management_settings = old_settings
         _cleanup()
+
+
+@pytest.mark.asyncio
+async def test_hashicorp_vault_access_mode_roundtrip(client, monkeypatch):
+    """access_mode is a plaintext (unencrypted) Vault setting that round-trips
+    through POST/GET, defaults to write_only, and is applied to the live
+    KeyManagementSettings so plain env vars are not probed in Vault."""
+    mock_prisma, mock_db = _make_mock_db()
+    mock_cfg = _make_mock_proxy_config()
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps, "proxy_config", mock_cfg)
+    old_client, old_kms = litellm.secret_manager_client, litellm._key_management_system
+    old_settings = litellm._key_management_settings
+    _set_admin()
+
+    try:
+        # 1. Explicit read_and_write is stored plaintext and applied live.
+        r = client.post(
+            VAULT_URL,
+            json={
+                "vault_addr": "https://vault.example.com",
+                "vault_token": "tok",
+                "access_mode": "read_and_write",
+            },
+        )
+        assert r.status_code == 200
+        data = _upserted_data(mock_db)
+        assert data["access_mode"] == "read_and_write"
+        assert litellm._key_management_settings.access_mode == "read_and_write"
+
+        # 2. GET returns the stored access_mode and exposes it in field_schema.
+        mock_db.find_unique = AsyncMock(return_value=_db_record(data))
+        r = client.get(VAULT_URL)
+        assert r.status_code == 200
+        assert r.json()["values"]["access_mode"] == "read_and_write"
+        assert "access_mode" in r.json()["field_schema"]["properties"]
+        assert len(r.json()["field_schema"]["properties"]["access_mode"]["description"]) > 0
+
+        # 3. Omitted access_mode falls back to the write_only default.
+        litellm._key_management_settings = KeyManagementSettings()
+        mock_db.find_unique = AsyncMock(return_value=None)
+        mock_db.upsert = AsyncMock(return_value=None)
+        r = client.post(
+            VAULT_URL, json={"vault_addr": "https://v.com", "vault_token": "tok"}
+        )
+        assert r.status_code == 200
+        assert _upserted_data(mock_db)["access_mode"] == "write_only"
+        assert litellm._key_management_settings.access_mode == "write_only"
+
+        # 4. Explicit write_only round-trips and stays plaintext.
+        r = client.post(
+            VAULT_URL,
+            json={
+                "vault_addr": "https://v.com",
+                "vault_token": "tok",
+                "access_mode": "write_only",
+            },
+        )
+        assert r.status_code == 200
+        assert _upserted_data(mock_db)["access_mode"] == "write_only"
+
+        # 5. Legacy DB records without access_mode still render write_only.
+        mock_db.find_unique = AsyncMock(
+            return_value=_db_record(
+                {
+                    "vault_addr": "enc_https://vault.example.com",
+                    "vault_token": "enc_tok",
+                    "store_virtual_keys": True,
+                    "prefix_for_stored_virtual_keys": "enc_litellm/",
+                }
+            )
+        )
+        r = client.get(VAULT_URL)
+        assert r.status_code == 200
+        assert r.json()["values"]["access_mode"] == "write_only"
+    finally:
+        litellm.secret_manager_client = old_client
+        litellm._key_management_system = old_kms
+        litellm._key_management_settings = old_settings
+        _cleanup()
+
+
+def test_hashicorp_legacy_access_mode_defaults_to_write_only():
+    """Existing Vault configs saved before access_mode existed must not fall
+    back to LiteLLM's read_only default on pod reload / DELETE cleanup."""
+    old_settings = litellm._key_management_settings
+    try:
+        litellm._key_management_settings = KeyManagementSettings(access_mode="read_only")
+        _apply_hashicorp_key_management_settings(
+            {
+                "store_virtual_keys": True,
+                "prefix_for_stored_virtual_keys": "litellm/",
+            }
+        )
+        assert litellm._key_management_settings.access_mode == "write_only"
+        assert litellm._key_management_settings.store_virtual_keys is True
+
+        litellm._key_management_settings = KeyManagementSettings(
+            store_virtual_keys=True,
+            access_mode="read_and_write",
+        )
+        _reset_hashicorp_key_management_settings()
+        assert litellm._key_management_settings.store_virtual_keys is False
+        assert litellm._key_management_settings.access_mode == "write_only"
+    finally:
+        litellm._key_management_settings = old_settings
 
 
 @pytest.mark.asyncio
@@ -502,4 +620,146 @@ class TestHashicorpVaultAuditLog:
 
             assert audit_calls == []
         finally:
+            _cleanup()
+
+
+# ── Enterprise license gate on the Vault secret manager ─────────────────────
+
+
+_PREMIUM_ERROR = (
+    "Hashicorp secret manager is only available for premium users. "
+    "You must be a LiteLLM Enterprise user to use this feature."
+)
+
+
+def _secret_manager_premium_error():
+    from litellm.secret_managers.hashicorp_secret_manager import (
+        SecretManagerPremiumGateError,
+    )
+
+    return SecretManagerPremiumGateError(_PREMIUM_ERROR)
+
+
+class TestVaultPremiumGate:
+    """XHub self-hosted deployments do not always carry a LiteLLM Enterprise
+    license. The premium gate stays on by default; operators opt in explicitly
+    with `XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=true`.
+
+    Without that, `POST /config_overrides/hashicorp_vault` fails during
+    `initialize_secret_manager()` and no Vault config is ever persisted.
+    """
+
+    @staticmethod
+    def _init_manager():
+        from litellm.secret_managers.hashicorp_secret_manager import (
+            HashicorpSecretManager,
+        )
+
+        return HashicorpSecretManager()
+
+    def test_manager_blocked_without_license_by_default(self, monkeypatch):
+        monkeypatch.delenv("XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS", raising=False)
+        monkeypatch.setenv("HCP_VAULT_ADDR", "https://vault.example.com")
+        monkeypatch.setenv("HCP_VAULT_TOKEN", "vault-token")
+        monkeypatch.setattr(ps, "premium_user", False)
+
+        with pytest.raises(SecretManagerPremiumGateError):
+            self._init_manager()
+        assert _is_premium_gate_error(ValueError(_PREMIUM_ERROR))
+
+    def test_manager_allowed_with_xhub_opt_in(self, monkeypatch):
+        monkeypatch.setenv("XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS", "true")
+        monkeypatch.setenv("HCP_VAULT_ADDR", "https://vault.example.com")
+        monkeypatch.setenv("HCP_VAULT_TOKEN", "vault-token")
+        monkeypatch.setattr(ps, "premium_user", False)
+        old_client, old_kms = litellm.secret_manager_client, litellm._key_management_system
+
+        try:
+            manager = self._init_manager()
+            assert litellm.secret_manager_client is manager
+            assert litellm._key_management_system == KeyManagementSystem.HASHICORP_VAULT
+        finally:
+            litellm.secret_manager_client = old_client
+            litellm._key_management_system = old_kms
+
+    def test_manager_allowed_for_premium_user(self, monkeypatch):
+        monkeypatch.delenv("XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS", raising=False)
+        monkeypatch.setenv("HCP_VAULT_ADDR", "https://vault.example.com")
+        monkeypatch.setenv("HCP_VAULT_TOKEN", "vault-token")
+        monkeypatch.setattr(ps, "premium_user", True)
+        old_client, old_kms = litellm.secret_manager_client, litellm._key_management_system
+
+        try:
+            self._init_manager()
+            assert litellm._key_management_system == KeyManagementSystem.HASHICORP_VAULT
+        finally:
+            litellm.secret_manager_client = old_client
+            litellm._key_management_system = old_kms
+
+    @pytest.mark.asyncio
+    async def test_save_returns_actionable_403_on_license_gate(
+        self, client, monkeypatch
+    ):
+        """A missing license must surface as 403 with remediation steps, not a
+        500 echoing upstream's enterprise marketing copy."""
+        mock_prisma, mock_db = _make_mock_db()
+        mock_cfg = _make_mock_proxy_config()
+        mock_cfg.initialize_secret_manager = MagicMock(
+            side_effect=_secret_manager_premium_error()
+        )
+        monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+        monkeypatch.setattr(ps, "proxy_config", mock_cfg)
+        old_client, old_kms = litellm.secret_manager_client, litellm._key_management_system
+        old_settings = litellm._key_management_settings
+        _set_admin()
+
+        try:
+            r = client.post(
+                VAULT_URL,
+                json={
+                    "vault_addr": "https://vault.example.com",
+                    "vault_token": "tok",
+                },
+            )
+            assert r.status_code == 403
+            detail = r.json()["detail"]
+            assert "XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS" in detail
+            assert "LITELLM_LICENSE" in detail
+            # Failure must stay atomic: nothing persisted.
+            mock_db.upsert.assert_not_awaited()
+        finally:
+            litellm.secret_manager_client = old_client
+            litellm._key_management_system = old_kms
+            litellm._key_management_settings = old_settings
+            _cleanup()
+
+    @pytest.mark.asyncio
+    async def test_non_license_init_failure_still_returns_500(
+        self, client, monkeypatch
+    ):
+        mock_prisma, mock_db = _make_mock_db()
+        mock_cfg = _make_mock_proxy_config()
+        mock_cfg.initialize_secret_manager = MagicMock(
+            side_effect=ValueError("connection refused")
+        )
+        monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+        monkeypatch.setattr(ps, "proxy_config", mock_cfg)
+        old_client, old_kms = litellm.secret_manager_client, litellm._key_management_system
+        old_settings = litellm._key_management_settings
+        _set_admin()
+
+        try:
+            r = client.post(
+                VAULT_URL,
+                json={
+                    "vault_addr": "https://vault.example.com",
+                    "vault_token": "tok",
+                },
+            )
+            assert r.status_code == 500
+            assert "connection refused" in r.json()["detail"]
+        finally:
+            litellm.secret_manager_client = old_client
+            litellm._key_management_system = old_kms
+            litellm._key_management_settings = old_settings
             _cleanup()

@@ -1570,6 +1570,7 @@ export const modelInfoCall = async (
   teamId?: string,
   sortBy?: string,
   sortOrder?: string,
+  personalOnly?: boolean,
 ) => {
   /**
    * Get all models on proxy
@@ -1588,6 +1589,9 @@ export const modelInfoCall = async (
     }
     if (teamId && teamId.trim()) {
       params.append("teamId", teamId.trim());
+    }
+    if (personalOnly) {
+      params.append("personalOnly", "true");
     }
     if (sortBy && sortBy.trim()) {
       params.append("sortBy", sortBy.trim());
@@ -6454,7 +6458,7 @@ export const uiAuditLogsCall = async ({
   params = {},
 }: UiAuditLogsCallOptions) => {
   try {
-    let url = proxyBaseUrl ? `${proxyBaseUrl}/audit` : `/audit`;
+    let url = proxyBaseUrl ? `${proxyBaseUrl}/xhub/audit-logs` : `/xhub/audit-logs`;
 
     const queryParams = new URLSearchParams();
     queryParams.append("page", page.toString());
@@ -6470,6 +6474,7 @@ export const uiAuditLogsCall = async ({
 
     const response = await fetch(url, {
       method: "GET",
+      credentials: "include",
       headers: {
         [globalLitellmHeaderName]: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
@@ -6477,8 +6482,13 @@ export const uiAuditLogsCall = async ({
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      const errorMessage = deriveErrorMessage(errorData);
+      let errorMessage = `Audit logs request failed (${response.status})`;
+      try {
+        const errorData = await response.json();
+        errorMessage = deriveErrorMessage(errorData) || errorMessage;
+      } catch {
+        // Keep a safe generic message when the proxy returns an empty/non-JSON error.
+      }
       handleError(errorMessage);
       throw new Error(errorMessage);
     }

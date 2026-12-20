@@ -465,6 +465,189 @@ async def test_can_team_access_model_all_team_models_expands_router_models():
     assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
 
 
+def test_team_scope_check_uses_team_scoped_candidates_for_duplicate_model_names():
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import _enforce_team_model_scope
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6-terra",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-global"},
+                "model_info": {
+                    "id": "orgless-terra",
+                    "db_model": True,
+                    "xhub_model_scope": "orgless_proxy_team",
+                },
+            },
+            {
+                "model_name": "gpt-5.6-terra_team-a",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-team-a"},
+                "model_info": {
+                    "id": "team-a-terra",
+                    "db_model": True,
+                    "team_id": "team-a",
+                    "team_public_model_name": "gpt-5.6-terra",
+                    "xhub_model_scope": "team_only",
+                },
+            },
+            {
+                "model_name": "gpt-5.6-terra_team-b",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-team-b"},
+                "model_info": {
+                    "id": "team-b-terra",
+                    "db_model": True,
+                    "team_id": "team-b",
+                    "team_public_model_name": "gpt-5.6-terra",
+                    "xhub_model_scope": "team_only",
+                },
+            },
+        ]
+    )
+    team = LiteLLM_TeamTable(team_id="team-a", organization_id="org-a")
+
+    _enforce_team_model_scope(
+        model="gpt-5.6-terra",
+        team_object=team,
+        llm_router=router,
+    )
+
+
+def test_team_scope_check_allows_unbound_model_for_any_team():
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import _enforce_team_model_scope
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "global-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-global"},
+                "model_info": {
+                    "id": "global-model",
+                    "db_model": True,
+                    "xhub_model_scope": "global",
+                },
+            }
+        ]
+    )
+
+    _enforce_team_model_scope(
+        model="global-model",
+        team_object=LiteLLM_TeamTable(team_id="team-a", organization_id="org-a"),
+        llm_router=router,
+    )
+    _enforce_team_model_scope(
+        model="global-model",
+        team_object=LiteLLM_TeamTable(team_id="team-b", organization_id="org-b"),
+        llm_router=router,
+    )
+
+
+@pytest.mark.asyncio
+async def test_proxy_admin_key_without_team_cannot_call_team_owned_model():
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "team-a-model",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-team-a"},
+                "model_info": {
+                    "id": "team-a-model",
+                    "db_model": True,
+                    "team_id": "team-a",
+                    "xhub_model_scope": "team_only",
+                },
+            }
+        ]
+    )
+    valid_token = UserAPIKeyAuth(
+        api_key="sk-admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+        models=["team-a-model"],
+        team_id=None,
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", None):
+        with patch("litellm.proxy.proxy_server.proxy_logging_obj", None):
+            with patch("litellm.proxy.proxy_server.user_api_key_cache", None):
+                with pytest.raises(ProxyException) as exc_info:
+                    await can_key_call_resolved_model(
+                        model="team-a-model",
+                        llm_model_list=None,
+                        valid_token=valid_token,
+                        llm_router=router,
+                    )
+    assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+
+
+def test_teamless_admin_global_scope_requires_explicit_authorization():
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import _enforce_team_model_scope
+
+    router = Router(model_list=[
+        {
+            "model_name": "global-model",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-global"},
+            "model_info": {"id": "global-id", "db_model": True, "xhub_model_scope": "global"},
+        },
+        {
+            "model_name": "legacy-global-model",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-global"},
+            "model_info": {"id": "legacy-global-id", "db_model": True, "xhub_model_scope": "orgless_proxy_team"},
+        },
+        {
+            "model_name": "private-model",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-team"},
+            "model_info": {"id": "private-id", "team_id": "team-a", "xhub_model_scope": "team_only"},
+        },
+        {
+            "model_name": "inconsistent-model",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "sk-team"},
+            "model_info": {"id": "inconsistent-id", "team_id": "team-a", "xhub_model_scope": "global"},
+        },
+    ])
+    for model in ("global-model", "global-id", "legacy-global-model", "legacy-global-id"):
+        _enforce_team_model_scope(model=model, team_object=None, llm_router=router, allow_teamless_admin_global=True)
+        with pytest.raises(ProxyException):
+            _enforce_team_model_scope(model=model, team_object=None, llm_router=router)
+    for model in ("private-id", "inconsistent-id"):
+        with pytest.raises(ProxyException):
+            _enforce_team_model_scope(model=model, team_object=None, llm_router=router, allow_teamless_admin_global=True)
+
+
+def test_team_scope_check_rejects_other_team_model_id():
+    from litellm import Router
+    from litellm.proxy.auth.auth_checks import _enforce_team_model_scope
+
+    router = Router(
+        model_list=[
+            {
+                "model_name": "gpt-5.6-terra_team-b",
+                "litellm_params": {"model": "openai/gpt-5", "api_key": "sk-team-b"},
+                "model_info": {
+                    "id": "team-b-terra",
+                    "db_model": True,
+                    "team_id": "team-b",
+                    "team_public_model_name": "gpt-5.6-terra",
+                    "xhub_model_scope": "team_only",
+                },
+            }
+        ]
+    )
+    team = LiteLLM_TeamTable(team_id="team-a", organization_id="org-a")
+
+    with pytest.raises(ProxyException) as exc_info:
+        _enforce_team_model_scope(
+            model="team-b-terra",
+            team_object=team,
+            llm_router=router,
+        )
+
+    assert exc_info.value.type == ProxyErrorTypes.team_model_access_denied
+
+
 @pytest.mark.asyncio
 async def test_get_key_object_should_reconnect_once_on_db_connection_error():
     mock_prisma_client = MagicMock()

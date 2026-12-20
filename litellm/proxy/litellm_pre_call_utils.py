@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import re
 import time
@@ -13,7 +14,13 @@ from starlette.datastructures import Headers
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
-from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS, PRE_CALL_EXECUTED_GUARDRAILS_KEY
+from litellm.constants import (
+    EXACT_CACHE_PARTITION_METADATA_KEY,
+    UI_SESSION_TOKEN_TEAM_ID,
+    LITELLM_PROXY_MASTER_KEY_ALIAS,
+    PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
+)
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     iter_client_callback_metadata_dicts,
@@ -38,6 +45,7 @@ from litellm.proxy.common_utils.callback_utils import (
     strip_callback_config,
 )
 from litellm.proxy.common_utils.http_parsing_utils import _safe_get_request_headers
+from litellm.types.caching import ExactCacheScope
 
 # Cache special headers as a frozenset for O(1) lookup performance
 _SPECIAL_HEADERS_CACHE = frozenset(v.value.lower() for v in SpecialHeaders._member_map_.values())
@@ -51,6 +59,10 @@ _EXPLICIT_SESSION_HEADERS = frozenset({"x-litellm-trace-id", "x-litellm-session-
 _SESSION_ID_VALUE_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _team_cache_partition(auth: UserAPIKeyAuth) -> str:
+    return hashlib.sha256(json.dumps(("team", auth.org_id, auth.team_id)).encode()).hexdigest()
 
 
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:
@@ -197,6 +209,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS = (
     "applied_guardrails",
     "applied_policies",
     "policy_sources",
+    "routing_decision",
     "standard_logging_object",
     "proxy_server_request",
     "secret_fields",
@@ -205,6 +218,7 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS = (
     "client_disconnected",
     "error_information",
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
+    SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
 )
 
 _UNTRUSTED_REQUEST_HEADER_CONTROL_FIELDS = frozenset(
@@ -1038,6 +1052,15 @@ class LiteLLMProxyRequestSetup:
         return user_api_key_logged_metadata
 
     @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        from litellm.caching.caching import exact_key_partition
+
+        team = user_api_key_dict.team_id
+        if scope == ExactCacheScope.TEAM and isinstance(team, str) and team.strip() and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _team_cache_partition(user_api_key_dict)
+        return exact_key_partition(user_api_key_dict)
+
+    @staticmethod
     def add_user_api_key_auth_to_request_metadata(
         data: dict,
         user_api_key_dict: UserAPIKeyAuth,
@@ -1454,6 +1477,10 @@ async def add_litellm_data_to_request(
         data=data, headers=_headers, user_api_key_dict=user_api_key_dict
     )
 
+    # Capture authenticated identity before header mappings can replace user_id.
+    exact_cache_partition = LiteLLMProxyRequestSetup.get_exact_cache_partition(
+        user_api_key_dict, getattr(proxy_config, "exact_cache_scope", ExactCacheScope.KEY)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -1599,6 +1626,8 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         _metadata_variable_name=_metadata_variable_name,
     )
+    # Stamp after both client metadata buckets have been sanitized.
+    data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = exact_cache_partition
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
@@ -1699,17 +1728,25 @@ async def add_litellm_data_to_request(
     # Add User-IP Address
     requester_ip_address = ""
     if True:  # Always set the IP Address if available
-        # logic for tracking IP Address
+        # Prefer the first client IP from the upstream HTTP_X_FORWARDED_FOR header.
+        # This header is supplied by the ingress/proxy chain and may contain a
+        # comma-separated list of addresses. If it is absent or blank, retain
+        # the existing configured X-Forwarded-For/source-IP fallback behavior.
+        http_x_forwarded_for = None
+        if request is not None and hasattr(request, "headers"):
+            http_x_forwarded_for = request.headers.get("http_x_forwarded_for")
 
-        # logic for tracking IP Address
-        if (
+        if http_x_forwarded_for and http_x_forwarded_for.strip():
+            requester_ip_address = http_x_forwarded_for.split(",", 1)[0].strip()
+        elif (
             general_settings is not None
             and general_settings.get("use_x_forwarded_for") is True
             and request is not None
             and hasattr(request, "headers")
             and "x-forwarded-for" in request.headers
+            and request.headers["x-forwarded-for"].strip()
         ):
-            requester_ip_address = request.headers["x-forwarded-for"]
+            requester_ip_address = request.headers["x-forwarded-for"].split(",", 1)[0].strip()
         elif (
             request is not None
             and hasattr(request, "client")

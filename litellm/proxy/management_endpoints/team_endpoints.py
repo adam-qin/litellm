@@ -109,6 +109,7 @@ from litellm.proxy.management_helpers.utils import (
 from litellm.proxy.utils import PrismaClient, handle_exception_on_proxy
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.organization_repository import OrganizationRepository
+from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.table_repositories import (
     AccessGroupRepository,
     DeletedTeamRepository,
@@ -211,7 +212,11 @@ class TeamMemberBudgetHandler:
 
     # Metadata keys that are owned and set by the server. Callers must not be
     # able to inject or overwrite these via request payloads.
-    SYSTEM_MANAGED_METADATA_KEYS = ("team_member_budget_id",)
+    SYSTEM_MANAGED_METADATA_KEYS = (
+        "team_member_budget_id",
+        "xhub_created_by",
+        "xhub_created_by_role",
+    )
 
     @staticmethod
     def strip_system_managed_metadata_keys(metadata: Optional[dict]) -> None:
@@ -786,6 +791,72 @@ async def _check_org_team_limits(
     )
 
 
+async def _validate_team_model_scope_references(
+    data: Union[NewTeamRequest, UpdateTeamRequest],
+    team: LiteLLM_TeamTable,
+    prisma_client: PrismaClient,
+    llm_router: Optional[Router],
+) -> None:
+    """Reject model and access-group references outside the target team's scope."""
+    from litellm.proxy.auth.model_scope import get_model_scope, team_can_use_model_info
+
+    model_names = set(data.models if data.models is not None else team.models or [])
+    access_group_ids = list(
+        data.access_group_ids if data.access_group_ids is not None else team.access_group_ids or []
+    )
+    if access_group_ids:
+        access_groups = await AccessGroupRepository(prisma_client).table.find_many(
+            where={"access_group_id": {"in": access_group_ids}}
+        )
+        for access_group in access_groups:
+            model_names.update(access_group.access_model_names or [])
+
+    model_names.discard(SpecialModelNames.all_proxy_models.value)
+    model_names.discard(SpecialModelNames.all_team_models.value)
+    model_names.discard("*")
+
+    # Resolve both router deployments and DB-only model rows. A model can be
+    # persisted in LiteLLM_ProxyModelTable without being present in the live
+    # router, so validating only get_model_list() would let team updates and
+    # access groups claim another team's DB model.
+    db_models_by_name: Dict[str, List[Any]] = {}
+    try:
+        db_models = await ModelRepository(prisma_client).table.find_many(
+            where={"model_name": {"in": sorted(model_names)}}
+        )
+        for db_model in db_models or []:
+            db_models_by_name.setdefault(db_model.model_name, []).append(db_model)
+    except Exception as e:
+        verbose_proxy_logger.exception(
+            "Failed to resolve DB models while validating team model scope: %s", e
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "Unable to verify model ownership scope"},
+        )
+
+    for model_name in model_names:
+        model_infos: List[Dict[str, Any]] = []
+        if llm_router is not None:
+            for deployment in llm_router.get_model_list(model_name=model_name) or []:
+                model_infos.append(deployment.get("model_info", {}))
+        for db_model in db_models_by_name.get(model_name, []):
+            db_info = db_model.model_info if isinstance(db_model.model_info, dict) else {}
+            model_infos.append({**db_info, "db_model": True})
+
+        scoped_model_infos = [info for info in model_infos if get_model_scope(info) is not None]
+        if scoped_model_infos and not any(team_can_use_model_info(info, team) for info in scoped_model_infos):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": (
+                        f"Model '{model_name}' is outside team '{team.team_id}' ownership scope. "
+                        "Team and access-group references cannot cross team or organization boundaries."
+                    )
+                },
+            )
+
+
 async def _check_user_team_limits(
     data: Union[NewTeamRequest, UpdateTeamRequest],
     user_api_key_dict: UserAPIKeyAuth,
@@ -906,6 +977,35 @@ def _should_auto_add_team_creator(
     return general_settings.get("disable_auto_add_proxy_admin_to_teams") is not True
 
 
+async def _verify_new_team_organization_access(
+    organization_id: Optional[str],
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    user_api_key_cache: Any,
+    proxy_logging_obj: Any,
+) -> None:
+    """Authorize the requested organization before reading its limits or models."""
+    if organization_id is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if user_api_key_dict.user_id is None:
+        raise HTTPException(status_code=403, detail="You do not have access to this organization")
+
+    caller_user = await get_user_object(
+        user_id=user_api_key_dict.user_id,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        user_id_upsert=False,
+        proxy_logging_obj=proxy_logging_obj,
+    )
+    if caller_user is not None and any(
+        membership.organization_id == organization_id
+        and membership.user_role == LitellmUserRoles.ORG_ADMIN.value
+        for membership in caller_user.organization_memberships or []
+    ):
+        return
+    raise HTTPException(status_code=403, detail="You do not have access to this organization")
+
+
 #### TEAM MANAGEMENT ####
 @router.post(
     "/team/new",
@@ -1011,7 +1111,9 @@ async def new_team(
             create_audit_log_for_update,
             general_settings,
             litellm_proxy_admin_name,
+            llm_router,
             prisma_client,
+            proxy_logging_obj,
             user_api_key_cache,
         )
 
@@ -1077,6 +1179,17 @@ async def new_team(
                     status_code=400,
                     detail={"error": f"Team id = {data.team_id} already exists. Please use a different team id."},
                 )
+
+        # Organization-scoped teams are tenant resources. Authorize the target
+        # organization before loading its limits/models so an unauthorized
+        # caller cannot probe another organization's configuration.
+        await _verify_new_team_organization_access(
+            organization_id=data.organization_id,
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
 
         # check org key limits - done here to handle inheriting org id from team
         if data.organization_id is not None and prisma_client is not None:
@@ -1163,6 +1276,11 @@ async def new_team(
         if isinstance(data.metadata, dict):
             TeamMemberBudgetHandler.strip_system_managed_metadata_keys(data.metadata)
         data_json = data.json()
+        if not isinstance(data_json.get("metadata"), dict):
+            data_json["metadata"] = {}
+        data_json["metadata"]["xhub_created_by"] = user_api_key_dict.user_id or litellm_proxy_admin_name
+        role = user_api_key_dict.user_role
+        data_json["metadata"]["xhub_created_by_role"] = role.value if isinstance(role, LitellmUserRoles) else role
 
         ## Handle Object Permission - MCP, Vector Stores etc.
         await enforce_all_proxy_mcp_servers_grant_is_admin_only(
@@ -1196,6 +1314,12 @@ async def new_team(
         complete_team_data = LiteLLM_TeamTable(
             **data_json,
             model_id=_model_id,
+        )
+        await _validate_team_model_scope_references(
+            data=data,
+            team=complete_team_data,
+            prisma_client=prisma_client,
+            llm_router=llm_router,
         )
 
         # Set Management Endpoint Metadata Fields
@@ -1816,6 +1940,22 @@ async def update_team(
                 existing_team_max_budget=existing_team_row.max_budget,
             )
 
+        effective_team_data = existing_team_row.model_dump()
+        # The request contains permission *updates* without an ID, while the
+        # team relation requires a persisted object_permission_id. Keep the
+        # existing relation for model-scope validation; the requested update
+        # is validated and upserted below by handle_update_object_permission.
+        effective_team_data.update(
+            {key: value for key, value in data.json(exclude_unset=True).items() if key != "object_permission"}
+        )
+        effective_team_data["organization_id"] = org_id_to_check
+        await _validate_team_model_scope_references(
+            data=data,
+            team=LiteLLM_TeamTable(**effective_team_data),
+            prisma_client=prisma_client,
+            llm_router=llm_router,
+        )
+
         updated_kv = data.json(exclude_unset=True)
 
         # Drop server-owned metadata keys from caller input so they can only
@@ -2071,27 +2211,18 @@ async def handle_update_object_permission(data_json: dict, existing_team_row: Li
     return data_json
 
 
-def _check_team_member_admin_add(
-    member: Union[Member, List[Member]],
-    premium_user: bool,
-):
-    if isinstance(member, Member) and member.role == "admin":
-        if premium_user is not True:
-            raise ValueError(f"Assigning team admins is a premium feature. {CommonProxyErrors.not_premium_user.value}")
-    elif isinstance(member, List):
-        for m in member:
-            if m.role == "admin":
-                if premium_user is not True:
-                    raise ValueError(
-                        f"Assigning team admins is a premium feature. Got={m}. {CommonProxyErrors.not_premium_user.value}. "
-                    )
-
-
 def team_call_validation_checks(
     prisma_client: Optional[PrismaClient],
     data: TeamMemberAddRequest,
-    premium_user: bool,
 ):
+    """Validate /team/member_add inputs.
+
+    XHub keeps Organization / org_admin / team_admin / team_member_permissions
+    available without a LiteLLM Enterprise license. Assigning ``role=admin``
+    is therefore an authorization check (proxy admin, org admin of the team's
+    org, or existing team admin via ``_validate_team_member_add_permissions``),
+    not a premium-user check.
+    """
     if prisma_client is None:
         raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
@@ -2100,14 +2231,6 @@ def team_call_validation_checks(
 
     if data.member is None:
         raise HTTPException(status_code=400, detail={"error": "No member/members passed in"})
-
-    try:
-        _check_team_member_admin_add(
-            member=data.member,
-            premium_user=premium_user,
-        )
-    except Exception as e:
-        raise HTTPException(status_code=400, detail={"error": str(e)})
 
 
 def team_member_add_duplication_check(
@@ -2557,7 +2680,6 @@ async def team_member_add(
     """
     from litellm.proxy.proxy_server import (
         litellm_proxy_admin_name,
-        premium_user,
         prisma_client,
         proxy_logging_obj,
         user_api_key_cache,
@@ -2567,7 +2689,6 @@ async def team_member_add(
         team_call_validation_checks(
             prisma_client=prisma_client,
             data=data,
-            premium_user=premium_user,
         )
     except HTTPException as e:
         raise e
@@ -2886,7 +3007,7 @@ async def team_member_update(
 
     Update team member budgets and team member role
     """
-    from litellm.proxy.proxy_server import premium_user, prisma_client
+    from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is None:
         raise HTTPException(status_code=500, detail={"error": "No db connected"})
@@ -2894,12 +3015,8 @@ async def team_member_update(
     if data.team_id is None:
         raise HTTPException(status_code=400, detail={"error": "No team id passed in"})
 
-    if data.role == "admin" and not premium_user:
-        # exactly the same text your proxy throws for add:
-        raise HTTPException(
-            status_code=400,
-            detail="Assigning team admins is a premium feature. You must be a LiteLLM Enterprise user to use this feature. If you have a license please set `LITELLM_LICENSE` in your env. Get a 7 day trial key here: https://www.litellm.ai/#trial. Pricing: https://www.litellm.ai/#pricing",
-        )
+    # Assigning ``role=admin`` is gated by proxy / org / team admin RBAC below,
+    # not by a LiteLLM Enterprise license.
     if data.user_id is None and data.user_email is None:
         raise HTTPException(
             status_code=400,

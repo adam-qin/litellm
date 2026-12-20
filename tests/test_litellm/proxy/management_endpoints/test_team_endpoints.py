@@ -48,6 +48,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     delete_team,
     list_available_teams,
     router,
+    team_call_validation_checks,
     team_member_add_duplication_check,
     team_member_delete,
     update_team,
@@ -73,14 +74,27 @@ mock_prisma_client = MagicMock()
 mock_prisma_client.db = MagicMock()
 mock_prisma_client.db.litellm_teamtable = MagicMock()
 mock_prisma_client.db.litellm_teamtable.update = AsyncMock()
+mock_prisma_client.db.litellm_proxymodeltable = MagicMock()
+mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
 
 # Fixture to provide the mock prisma client
 @pytest.fixture(autouse=True)
 def mock_db_client():
-    with patch(
-        "litellm.proxy.proxy_server.prisma_client", mock_prisma_client
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_prisma_client),
+        # These tests target team endpoint data shaping and budget behavior. The
+        # ownership validator has dedicated coverage and requires a live-model
+        # repository fixture, so keep unrelated mocks isolated from that lookup.
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._validate_team_model_scope_references",
+            new_callable=AsyncMock,
+        ),
     ):  # Mock in both places if necessary
+        # ModelRepository uses the Prisma-generated proxy-model table name.
+        # Keep this async stub present even when individual tests replace db.
+        mock_prisma_client.db.litellm_proxymodeltable = MagicMock()
+        mock_prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
         yield mock_prisma_client
     mock_prisma_client.reset_mock()
 
@@ -381,6 +395,40 @@ async def test_update_team_permissions_success(mock_db_client, mock_admin_auth):
 
 
 @pytest.mark.asyncio
+async def test_new_team_passes_router_to_model_scope_validation(mock_db_client, mock_admin_auth):
+    """Creating a team must pass the live router into ownership validation."""
+    from fastapi import Request
+
+    from litellm.proxy._types import NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    mock_db_client.jsonify_team_object = lambda db_data: db_data
+    mock_db_client.db = MagicMock()
+    team_row = MagicMock(team_id="new-team")
+    team_row.model_dump.return_value = {"team_id": "new-team"}
+    mock_db_client.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    mock_db_client.db.litellm_teamtable.create = AsyncMock(return_value=team_row)
+    mock_router = MagicMock()
+
+    with patch("litellm.proxy.proxy_server.llm_router", mock_router), patch(
+        "litellm.proxy.management_endpoints.team_endpoints._validate_team_model_scope_references",
+        new_callable=AsyncMock,
+    ) as mock_validate, patch(
+        "litellm.proxy.management_endpoints.team_endpoints._add_team_members_to_team",
+        new_callable=AsyncMock,
+    ):
+        await new_team(
+            data=NewTeamRequest(team_alias="router-regression-team"),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=mock_admin_auth,
+        )
+
+    mock_validate.assert_awaited_once()
+    assert mock_validate.call_args.kwargs["llm_router"] is mock_router
+    mock_db_client.db.litellm_teamtable.create.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_new_team_with_object_permission(mock_db_client, mock_admin_auth):
     """
     Test that /team/new correctly handles object_permission by:
@@ -595,6 +643,8 @@ async def test_new_team_disable_auto_add_proxy_admin_flag(
     mock_db_client.get_data = AsyncMock(return_value=None)
     mock_db_client.update_data = AsyncMock(return_value=MagicMock())
     mock_db_client.db = MagicMock()
+    mock_db_client.db.litellm_proxymodeltable = MagicMock()
+    mock_db_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
 
     team_create_result = MagicMock(team_id="team-789")
     team_create_result.model_dump.return_value = {"team_id": "team-789"}
@@ -632,6 +682,90 @@ async def test_new_team_disable_auto_add_proxy_admin_flag(
     member_add_request = mock_add_members.call_args.kwargs["data"]
     member_user_ids = [m.user_id for m in member_add_request.member]
     assert ("admin-user-1" in member_user_ids) is expect_creator_added
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_enabled", [True, False])
+async def test_new_team_audit_uses_authenticated_caller(
+    mock_db_client, audit_enabled
+):
+    """A successful team creation audits the real caller only when enabled."""
+    import litellm
+    from fastapi import Request
+    from litellm.proxy._types import NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    mock_db_client.jsonify_team_object = lambda db_data: db_data
+    mock_db_client.get_data = AsyncMock(return_value=None)
+    mock_db_client.db = MagicMock()
+    team_row = MagicMock(team_id="audit-team")
+    team_row.model_dump.return_value = {"team_id": "audit-team"}
+    mock_db_client.db.litellm_teamtable.create = AsyncMock(return_value=team_row)
+    mock_db_client.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    mock_db_client.db.litellm_proxymodeltable = MagicMock()
+    mock_db_client.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+    auth = UserAPIKeyAuth(
+        api_key="hashed-test-credential",
+        user_id="real-admin",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
+    )
+
+    with (
+        patch("litellm.store_audit_logs", audit_enabled),
+        patch("litellm.proxy.management_endpoints.team_endpoints._add_team_members_to_team", new_callable=AsyncMock),
+        patch("litellm.proxy.management_endpoints.team_endpoints._validate_team_model_scope_references", new_callable=AsyncMock),
+        patch("litellm.proxy.proxy_server.create_audit_log_for_update", new_callable=AsyncMock) as audit,
+    ):
+        await new_team(
+            data=NewTeamRequest(team_id="audit-team"),
+            http_request=MagicMock(spec=Request),
+            user_api_key_dict=auth,
+            litellm_changed_by="spoofed-admin",
+        )
+        await asyncio.sleep(0)
+
+    if audit_enabled:
+        audit.assert_awaited_once()
+        entry = audit.await_args.kwargs["request_data"]
+        assert entry.object_id == "audit-team"
+        assert entry.action == "created"
+        assert entry.changed_by == "real-admin"
+        assert entry.changed_by_api_key == "hashed-test-credential"
+    else:
+        audit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_new_team_denied_before_writes_or_audit(mock_db_client):
+    """Organization denial must precede model, team, and audit writes."""
+    import litellm
+    from fastapi import Request
+    from litellm.proxy._types import NewTeamRequest
+    from litellm.proxy.management_endpoints.team_endpoints import new_team
+
+    mock_db_client.get_data = AsyncMock(return_value=None)
+    mock_db_client.db = MagicMock()
+    mock_db_client.db.litellm_teamtable.count = AsyncMock(return_value=0)
+    mock_db_client.db.litellm_teamtable.create = AsyncMock()
+    mock_db_client.db.litellm_modeltable.create = AsyncMock()
+    auth = UserAPIKeyAuth(user_id="other-user", user_role=LitellmUserRoles.INTERNAL_USER)
+
+    with (
+        patch("litellm.store_audit_logs", True),
+        patch("litellm.proxy.management_endpoints.team_endpoints._verify_new_team_organization_access", new_callable=AsyncMock, side_effect=HTTPException(status_code=403, detail="not allowed")),
+        patch("litellm.proxy.proxy_server.create_audit_log_for_update", new_callable=AsyncMock) as audit,
+    ):
+        with pytest.raises(Exception, match="not allowed"):
+            await new_team(
+                data=NewTeamRequest(team_id="denied-team", organization_id="other-org"),
+                http_request=MagicMock(spec=Request),
+                user_api_key_dict=auth,
+            )
+        await asyncio.sleep(0)
+
+    mock_db_client.db.litellm_modeltable.create.assert_not_awaited()
+    mock_db_client.db.litellm_teamtable.create.assert_not_awaited()
+    audit.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -895,6 +1029,24 @@ def test_team_member_add_duplication_check_allows_new_member():
     except ProxyException:
         # If a ProxyException is raised, the test should fail
         pytest.fail("ProxyException should not be raised for a new member")
+
+
+def test_team_call_validation_allows_admin_without_premium():
+    """XHub keeps team_admin assignment available without a LiteLLM license."""
+    data = TeamMemberAddRequest(
+        team_id="test-team-123",
+        member=Member(user_id="new-admin", role="admin"),
+    )
+    team_call_validation_checks(prisma_client=object(), data=data)
+
+    bulk = TeamMemberAddRequest(
+        team_id="test-team-123",
+        member=[
+            Member(user_id="new-admin-1", role="admin"),
+            Member(user_id="new-user-1", role="user"),
+        ],
+    )
+    team_call_validation_checks(prisma_client=object(), data=bulk)
 
 
 @pytest.mark.asyncio
@@ -1953,9 +2105,11 @@ async def test_update_team_team_member_budget_not_passed_to_db():
     ):
         # Setup mock prisma client
         mock_existing_team = MagicMock()
+        mock_existing_team.organization_id = None
         mock_existing_team.model_dump.return_value = {
             "team_id": "test_team_id",
             "team_alias": "test_team",
+            "organization_id": None,
             "metadata": {"team_member_budget_id": "budget_123"},
         }
         mock_prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
@@ -2385,9 +2539,11 @@ async def test_update_team_with_team_member_budget_duration():
         ) as mock_upsert_budget,
     ):
         mock_existing_team = MagicMock()
+        mock_existing_team.organization_id = None
         mock_existing_team.model_dump.return_value = {
             "team_id": "test_team_id",
             "team_alias": "test_team",
+            "organization_id": None,
             "metadata": {"team_member_budget_id": "budget_123"},
         }
         mock_existing_team.metadata = {"team_member_budget_id": "budget_123"}
@@ -4238,6 +4394,13 @@ async def test_new_team_org_scoped_budget_bypasses_user_limit():
         user_id="org-admin-user-123",
         user_max_budget=3.0,  # Restrictive personal budget
         models=[],  # Empty models list to bypass model validation
+        organization_memberships=[
+            LiteLLM_OrganizationMembershipTable(
+                user_id="org-admin-user-123",
+                organization_id="test-org-123",
+                user_role=LitellmUserRoles.ORG_ADMIN.value,
+            )
+        ],
     )
 
     # Create team request with budget ($50) that's within org's limit but exceeds user's personal limit
@@ -4382,6 +4545,9 @@ async def test_new_team_org_scoped_models_bypasses_user_limit():
         user_id="org-admin-user-456",
         user_max_budget=None,  # No budget restriction for this test
         models=["no-default-models"],  # Restrictive personal models
+        organization_memberships=_org_admin_membership(
+            "org-admin-user-456", "test-org-456"
+        ),
     )
 
     # Create team request with models that are within org's allowed models but not user's
@@ -4670,6 +4836,9 @@ async def test_new_team_org_scoped_budget_exceeds_org_limit():
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="org-admin-user-budget-test",
         models=[],
+        organization_memberships=_org_admin_membership(
+            "org-admin-user-budget-test", "test-org-budget-limit"
+        ),
     )
 
     # Create team request with budget ($150) that exceeds org's limit ($100)
@@ -4750,6 +4919,9 @@ async def test_new_team_org_scoped_models_not_in_org_models():
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="org-admin-user-models-test",
         models=[],
+        organization_memberships=_org_admin_membership(
+            "org-admin-user-models-test", "test-org-models-limit"
+        ),
     )
 
     # Create team request with model not in org's allowed list
@@ -6089,6 +6261,9 @@ async def test_new_team_org_scoped_tpm_exceeds_org_limit():
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="org-admin-tpm-test",
         models=[],
+        organization_memberships=_org_admin_membership(
+            "org-admin-tpm-test", "test-org-tpm"
+        ),
         tpm_limit=1000,  # User's personal limit (should be bypassed for org teams)
     )
 
@@ -6165,6 +6340,9 @@ async def test_new_team_org_scoped_rpm_exceeds_org_limit():
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="org-admin-rpm-test",
         models=[],
+        organization_memberships=_org_admin_membership(
+            "org-admin-rpm-test", "test-org-rpm"
+        ),
         rpm_limit=100,  # User's personal limit (should be bypassed for org teams)
     )
 
@@ -6242,6 +6420,9 @@ async def test_new_team_org_scoped_tpm_rpm_bypasses_user_limit():
         user_role=LitellmUserRoles.INTERNAL_USER,
         user_id="org-admin-bypass-test",
         models=[],
+        organization_memberships=_org_admin_membership(
+            "org-admin-bypass-test", "test-org-bypass"
+        ),
         tpm_limit=1000,  # Restrictive user TPM limit
         rpm_limit=100,  # Restrictive user RPM limit
     )
@@ -9086,7 +9267,11 @@ async def test_new_team_encrypts_callback_vars(
     from litellm.proxy.management_endpoints.team_endpoints import new_team
     from litellm.proxy.utils import PrismaClient
 
-    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-32-bytes-aaaaaaaaaaaaaa")
+    salt_key = "test-salt-32-bytes-aaaaaaaaaaaaaa"
+    monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
+    # The helper falls back to the proxy master key in some test import paths;
+    # pin both sources so this test exercises encryption rather than fallback.
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", salt_key)
 
     # Use the real jsonify helpers so the encrypted dict goes through the
     # actual JSON serialization production uses (catches non-serializable
@@ -9147,6 +9332,16 @@ def _non_admin_auth():
     )
 
 
+def _org_admin_membership(user_id: str, organization_id: str):
+    return [
+        LiteLLM_OrganizationMembershipTable(
+            user_id=user_id,
+            organization_id=organization_id,
+            user_role=LitellmUserRoles.ORG_ADMIN.value,
+        )
+    ]
+
+
 def test_check_passthrough_routes_caller_permission_team():
     from litellm.proxy._types import NewTeamRequest
     from litellm.proxy.management_endpoints.common_utils import (
@@ -9160,12 +9355,23 @@ def test_check_passthrough_routes_caller_permission_team():
         NewTeamRequest(allowed_passthrough_routes=["/foo/*"]), admin, entity="team"
     )
 
+    # An omitted/empty field is a no-op and does not require elevated access.
     _check_passthrough_routes_caller_permission(
         NewTeamRequest(), non_admin, entity="team"
     )
     _check_passthrough_routes_caller_permission(
         NewTeamRequest(allowed_passthrough_routes=[]), non_admin, entity="team"
     )
+
+    # Setting passthrough routes is a proxy-admin-only operation, including for
+    # team resources. Keep this assertion aligned with the production guard.
+    with pytest.raises(HTTPException) as exc:
+        _check_passthrough_routes_caller_permission(
+            NewTeamRequest(allowed_passthrough_routes=["/team/*"]),
+            non_admin,
+            entity="team",
+        )
+    assert exc.value.status_code == 403
 
     with pytest.raises(HTTPException) as exc:
         _check_passthrough_routes_caller_permission(
@@ -9882,6 +10088,109 @@ async def _drive_team_write(
                 litellm_changed_by=None,
             )
         return result, pc.db.litellm_teamtable.update
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["post", "patch"])
+@pytest.mark.parametrize("existing_permission_id", [None, "persisted-permission"])
+async def test_team_settings_permission_update_keeps_model_scope_validation(
+    kind, existing_permission_id
+):
+    """Permission updates lack a DB ID; scope validation must use the old relation."""
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable
+
+    existing_permission = (
+        LiteLLM_ObjectPermissionTable(
+            object_permission_id=existing_permission_id,
+            mcp_servers=["existing-server"],
+        )
+        if existing_permission_id
+        else None
+    )
+    observed = []
+
+    async def validate_scope(*, data, team, prisma_client, llm_router):
+        observed.append(team)
+        assert team.models == ["allowed-model"]
+        assert team.object_permission == existing_permission
+
+    async def persist_permission(*, data_json, existing_team_row):
+        assert existing_team_row.object_permission_id == existing_permission_id
+        assert data_json.pop("object_permission")["mcp_servers"] == []
+        data_json["object_permission_id"] = "updated-permission"
+        return data_json
+
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._validate_team_model_scope_references",
+            new=validate_scope,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.handle_update_object_permission",
+            new=persist_permission,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.enforce_all_proxy_mcp_servers_grant_is_admin_only",
+            new=AsyncMock(),
+        ),
+    ):
+        _, update_mock = await _drive_team_write(
+            kind,
+            existing_kwargs={
+                "models": ["allowed-model"],
+                "object_permission_id": existing_permission_id,
+                "object_permission": existing_permission,
+            },
+            payload={
+                "object_permission": {
+                    "mcp_servers": [],
+                    "mcp_access_groups": [],
+                    "mcp_tool_permissions": {},
+                    "mcp_toolsets": [],
+                }
+            },
+        )
+
+    assert len(observed) == 1
+    written = update_mock.call_args.kwargs["data"]
+    assert written["object_permission_id"] == "updated-permission"
+    assert "object_permission" not in written
+
+
+@pytest.mark.asyncio
+async def test_team_settings_permission_update_rejects_out_of_scope_models():
+    """Permission changes must not bypass the existing model ownership gate."""
+
+    async def reject_scope(*, data, team, prisma_client, llm_router):
+        assert team.object_permission is None
+        assert team.models == ["other-team-model"]
+        raise HTTPException(status_code=403, detail="out of scope")
+
+    persist_permission = AsyncMock()
+    with (
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._validate_team_model_scope_references",
+            new=reject_scope,
+        ),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints.handle_update_object_permission",
+            new=persist_permission,
+        ),
+    ):
+        with pytest.raises((HTTPException, ProxyException)) as exc_info:
+            await _drive_team_write(
+                "post",
+                existing_kwargs={"models": ["allowed-model"]},
+                payload={
+                    "models": ["other-team-model"],
+                    "object_permission": {"mcp_servers": [], "mcp_toolsets": []},
+                },
+            )
+
+    assert getattr(exc_info.value, "status_code", None) == 403 or str(
+        getattr(exc_info.value, "code", "")
+    ) == "403"
+    persist_permission.assert_not_awaited()
 
 
 async def _written_metadata(kind, existing_metadata, body):

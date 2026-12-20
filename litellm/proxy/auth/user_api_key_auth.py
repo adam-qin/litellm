@@ -1957,6 +1957,7 @@ async def _user_api_key_auth_builder(
                 # guardrails (or any other metadata) added after the key was cached
                 # are picked up on subsequent requests without a cache eviction.
                 valid_token.team_metadata = _team_obj.metadata
+                valid_token.team_organization_id = _team_obj.organization_id
             else:
                 valid_token.team_object_permission = None
 
@@ -2102,6 +2103,7 @@ def _team_obj_from_token(valid_token: UserAPIKeyAuth) -> LiteLLM_TeamTableCached
         blocked=valid_token.team_blocked,
         models=valid_token.team_models,
         metadata=valid_token.team_metadata,
+        organization_id=valid_token.team_organization_id,
         object_permission_id=valid_token.team_object_permission_id,
     )
 
@@ -2327,6 +2329,8 @@ async def _run_centralized_common_checks(
         None if isinstance(global_spend_result, BaseException) else global_spend_result
     )
 
+    if team_object is not None:
+        user_api_key_auth_obj.team_organization_id = team_object.organization_id
     if user_api_key_auth_obj.org_id is None and team_object is not None and team_object.organization_id is not None:
         user_api_key_auth_obj.org_id = team_object.organization_id
 
@@ -2549,6 +2553,27 @@ async def user_api_key_auth(
 
         ## ENSURE DISABLE ROUTE WORKS ACROSS ALL USER AUTH FLOWS ##
         RouteChecks.should_call_route(route=route, valid_token=user_api_key_auth_obj, request=request)
+
+        # A dashboard session key carries a sentinel team id. Playground sends
+        # the selected real team in request metadata; resolve it before the
+        # centralized checks so team budgets/model ACLs use that team context.
+        from litellm.proxy._experimental.mcp_server.ui_session_utils import (
+            get_selected_team_id_from_request_data,
+            resolve_selected_ui_session_team_auth,
+        )
+
+        selected_team_id = get_selected_team_id_from_request_data(request_data)
+        if selected_team_id:
+
+            resolved_auth = await resolve_selected_ui_session_team_auth(
+                user_api_key_auth_obj, selected_team_id
+            )
+            if resolved_auth is not user_api_key_auth_obj:
+                # The dashboard session key is not a real virtual key. Its
+                # placeholder allowlist must not shadow the selected team's
+                # model permissions; common_checks enforces team ACLs below.
+                resolved_auth.models = []
+                user_api_key_auth_obj = resolved_auth
 
         # Single authorization point. Builder paths MUST NOT call common_checks.
         # Route through the same exception handler the builder uses so
@@ -2798,13 +2823,33 @@ async def _enforce_key_and_fallback_model_access(
     Key-level model allowlist and client fallbacks (same as standard auth).
     Not included in common_checks — common_checks enforces team/user/project model access only.
     """
-    config = valid_token.config
+    # Dashboard Playground sends the selected team in litellm_metadata. Resolve
+    # the UI session token before key-level model checks so team-bound models do
+    # not get rejected by the sentinel session key's placeholder allowlist.
+    from litellm.proxy._experimental.mcp_server.ui_session_utils import (
+        get_selected_team_id_from_request_data,
+        resolve_selected_ui_session_team_auth,
+    )
+
+    effective_token = valid_token
+    selected_team_id = get_selected_team_id_from_request_data(request_data)
+    if selected_team_id:
+
+        effective_token = await resolve_selected_ui_session_team_auth(
+            valid_token, selected_team_id
+        )
+        if effective_token is not valid_token:
+            # Team authorization is enforced by common_checks later. The UI
+            # session's placeholder key allowlist must not shadow that check.
+            effective_token.models = []
+
+    config = effective_token.config
 
     if config != {}:
         model_list = config.get("model_list", [])
         new_model_list = model_list
         verbose_proxy_logger.debug(f"\n new llm router model list {new_model_list}")
-    elif isinstance(valid_token.models, list) and "all-team-models" in valid_token.models:
+    elif isinstance(effective_token.models, list) and "all-team-models" in effective_token.models:
         pass
     else:
         model = _get_model_from_request_context(
@@ -2818,7 +2863,7 @@ async def _enforce_key_and_fallback_model_access(
             await can_key_call_model(
                 model=model,
                 llm_model_list=llm_model_list,
-                valid_token=valid_token,
+                valid_token=effective_token,
                 llm_router=llm_router,
             )
 
@@ -2832,7 +2877,7 @@ async def _enforce_key_and_fallback_model_access(
             await can_key_call_model(
                 model=_name,
                 llm_model_list=llm_model_list,
-                valid_token=valid_token,
+                valid_token=effective_token,
                 llm_router=llm_router,
             )
             await is_valid_fallback_model(

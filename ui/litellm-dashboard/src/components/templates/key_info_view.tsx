@@ -46,7 +46,7 @@ interface KeyInfoViewProps {
 // a real value, not "empty", so isEmptyValue(false) is false and the loop would never
 // drop it — we'd resend false on every edit and trip the gate. Booleans get their own
 // "send only when changed" guard instead (see disable_global_guardrails below).
-const PREMIUM_METADATA_FIELDS = ["policies", "guardrails", "prompts", "tags", "allowed_passthrough_routes"] as const;
+const PREMIUM_METADATA_FIELDS = ["policies", "guardrails", "prompts"] as const;
 
 const isEmptyValue = (v: unknown): boolean =>
   v == null || (Array.isArray(v) && v.length === 0) || (typeof v === "string" && v.trim() === "");
@@ -483,9 +483,11 @@ export default function KeyInfoView({
         isBlocked={isBlocked}
         canModifyKey={canModifyKey}
         backButtonText={backButtonText}
-        regenerateDisabled={!premiumUser}
+        // Regeneration is community-enabled; the backend still enforces
+        // ownership, organization/team scope, and team-member permissions.
+        regenerateDisabled={!canModifyKey}
         regenerateTooltip={
-          !premiumUser ? "This is a LiteLLM Enterprise feature, and requires a valid key to use." : undefined
+          !canModifyKey ? "You are not authorized to regenerate this key." : undefined
         }
       />
 

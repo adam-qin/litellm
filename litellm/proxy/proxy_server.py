@@ -220,6 +220,7 @@ import litellm._redis
 from litellm import Router
 from litellm._logging import verbose_proxy_logger, verbose_router_logger
 from litellm.caching.caching import DualCache, RedisCache
+from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.caching.redis_cluster_cache import RedisClusterCache
 from litellm.constants import (
     _REALTIME_BODY_CACHE_SIZE,
@@ -300,6 +301,7 @@ from litellm.proxy.common_request_processing import (
     create_response,
 )
 from litellm.proxy.common_utils.callback_utils import initialize_callbacks_on_proxy
+from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.debug_utils import init_verbose_loggers
 from litellm.proxy.common_utils.debug_utils import router as debugging_endpoints_router
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
@@ -459,6 +461,9 @@ from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
 from litellm.proxy.management_endpoints.workflow_management_endpoints import (
     router as workflow_management_router,
 )
+from litellm.proxy.management_endpoints.xhub_audit_log_endpoints import (
+    router as xhub_audit_log_router,
+)
 from litellm.proxy.management_helpers.audit_logs import (
     create_audit_log_for_update,
     create_object_audit_log,
@@ -492,6 +497,7 @@ from litellm.proxy.middleware.in_flight_requests_middleware import (
     InFlightRequestsMiddleware,
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
+from litellm.proxy.middleware.gzip_middleware import GZipBufferedResponseMiddleware
 from litellm.proxy.middleware.request_size_limit_middleware import (
     RequestSizeLimitMiddleware,
 )
@@ -545,6 +551,7 @@ from litellm.proxy.utils import (
     _get_redoc_url,
     _is_projected_spend_over_limit,
     _is_valid_team_configs,
+    evict_config_param,
     get_config_param,
     get_custom_url,
     get_error_message_str,
@@ -1142,6 +1149,12 @@ async def proxy_startup_event(app: FastAPI):
         except Exception as e:
             verbose_proxy_logger.error(f"Error stopping DB health watchdog task: {e}")
 
+    if proxy_config.config_sync_subscriber is not None:
+        try:
+            await proxy_config.config_sync_subscriber.stop()
+        except Exception as e:
+            verbose_proxy_logger.error(f"Error stopping config sync subscriber: {e}")
+
     await proxy_shutdown_event()  # type: ignore[reportGeneralTypeIssues]
 
 
@@ -1592,7 +1605,7 @@ try:
         Checks for:
         - Directory exists
         - Has index.html (main entry point)
-        - Has _next directory (Next.js assets)
+        - Has _next directory containing at least one Next.js asset
 
         Returns True if UI directory appears valid and servable.
         """
@@ -1603,9 +1616,20 @@ try:
         if not os.path.exists(os.path.join(ui_path, "index.html")):
             return False
 
-        # Must have _next directory with Next.js assets
+        # Must have _next directory with at least one generated asset. A
+        # directory created by an emptyDir mount can otherwise make the proxy
+        # start successfully while every browser bundle is unavailable.
         next_dir = os.path.join(ui_path, "_next")
         if not os.path.isdir(next_dir):
+            return False
+        try:
+            if not any(
+                os.path.isfile(os.path.join(current_root, filename))
+                for current_root, _, filenames in os.walk(next_dir)
+                for filename in filenames
+            ):
+                return False
+        except (OSError, PermissionError):
             return False
 
         return True
@@ -1869,7 +1893,7 @@ try:
         verbose_proxy_logger.exception(f"Error while restructuring UI directory {ui_path}: {e}")
 
 except Exception:
-    pass
+    verbose_proxy_logger.exception("Failed to initialize the Admin UI; /ui routes may be unavailable")
 current_dir = os.path.dirname(os.path.abspath(__file__))
 # ui_path = os.path.join(current_dir, "_experimental", "out")
 # # Mount this test directory instead
@@ -1913,6 +1937,8 @@ app.add_middleware(
 )
 app.add_middleware(InFlightRequestsMiddleware)
 app.add_middleware(SecurityHeadersMiddleware)
+# Only buffered dashboard GETs are compressed; inference and streaming bypass this.
+app.add_middleware(GZipBufferedResponseMiddleware)
 
 
 def mount_swagger_ui():
@@ -3866,9 +3892,11 @@ class ProxyConfig:
 
     def __init__(self) -> None:
         self.config: Dict[str, Any] = {}
+        self.exact_cache_scope = ExactCacheScope.KEY
         self._last_semantic_filter_config: Optional[Dict[str, Any]] = None
         self._last_hashicorp_vault_config: Optional[Dict[str, Any]] = None
         self.worker_registry: List["WorkerRegistryEntry"] = []
+        self.config_sync_subscriber: ConfigSyncSubscriber | None = None
 
     def is_yaml(self, config_file_path: str) -> bool:
         if not os.path.isfile(config_file_path):
@@ -4154,7 +4182,10 @@ class ProxyConfig:
         if "default_redis_ttl" in cache_params:
             litellm.default_redis_ttl = cache_params["default_redis_ttl"]
 
-        litellm.cache = Cache(**cache_params)
+        backend_params = cache_params.copy()
+        scope = ExactCacheScope(backend_params.pop(EXACT_CACHE_SCOPE_PARAM, ExactCacheScope.KEY))
+        litellm.cache = Cache(**backend_params)
+        self.exact_cache_scope = scope
 
         resolved_usage_cache = redis_usage_cache
         cache_backend = litellm.cache.cache if litellm.cache is not None else None
@@ -4457,7 +4488,7 @@ class ProxyConfig:
 
                     verbose_proxy_logger.debug("passed cache type=%s", cache_type)
 
-                    if (cache_type == "redis" or cache_type == "redis-semantic") and len(cache_params.keys()) == 0:
+                    if (cache_type == "redis" or cache_type == "redis-semantic") and not (cache_params.keys() - {EXACT_CACHE_SCOPE_PARAM}):
                         cache_host = get_secret("REDIS_HOST", None)
                         cache_port = get_secret("REDIS_PORT", None)
                         cache_password = None
@@ -5314,12 +5345,12 @@ class ProxyConfig:
             model.model_info["db_model"] = True
             model.model_info["blocked"] = bool(getattr(model, "blocked", False))
 
-        if premium_user is True:
-            # seeing "created_at", "updated_at", "created_by", "updated_by" is a LiteLLM Enterprise Feature
-            model.model_info["created_at"] = getattr(model, "created_at", None)
-            model.model_info["updated_at"] = getattr(model, "updated_at", None)
-            model.model_info["created_by"] = getattr(model, "created_by", None)
-            model.model_info["updated_by"] = getattr(model, "updated_by", None)
+        # created_by is used by the dashboard to decide who can edit a DB model.
+        # Do not gate it (or the adjacent audit timestamps) on premium_user.
+        model.model_info["created_at"] = getattr(model, "created_at", None)
+        model.model_info["updated_at"] = getattr(model, "updated_at", None)
+        model.model_info["created_by"] = getattr(model, "created_by", None)
+        model.model_info["updated_by"] = getattr(model, "updated_by", None)
 
         if model.model_info is not None and isinstance(model.model_info, dict):
             if "id" not in model.model_info:
@@ -6390,6 +6421,7 @@ class ProxyConfig:
             _apply_hashicorp_key_management_settings,
             _clear_hashicorp_vault_state,
             _get_current_env_values,
+            _is_premium_gate_error,
             _parse_config_value,
             _set_env_vars,
         )
@@ -6440,6 +6472,12 @@ class ProxyConfig:
             self._last_hashicorp_vault_config = config_data.copy()
             verbose_proxy_logger.debug("Hashicorp Vault config override loaded from DB")
         except Exception as e:
+            if _is_premium_gate_error(e):
+                verbose_proxy_logger.warning(
+                    "Hashicorp Vault config found in DB but this pod is not licensed for the "
+                    "Vault secret manager. Set LITELLM_LICENSE, or set "
+                    "XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=true on XHub self-hosted deployments."
+                )
             verbose_proxy_logger.exception(
                 "Error loading Hashicorp Vault config override from DB: %s",
                 str(e),
@@ -6536,7 +6574,7 @@ class ProxyConfig:
                         },
                     },
                 )
-                await invalidate_config_param("model_cost_map_reload_config")
+                await evict_config_param("model_cost_map_reload_config")
 
                 verbose_proxy_logger.info(
                     f"Model cost map reloaded successfully. Models count: {len(new_model_cost_map) if new_model_cost_map else 0}"
@@ -6631,7 +6669,7 @@ class ProxyConfig:
                         },
                     },
                 )
-                await invalidate_config_param("anthropic_beta_headers_reload_config")
+                await evict_config_param("anthropic_beta_headers_reload_config")
 
                 # Count providers in config
                 provider_count = sum(1 for k in new_config.keys() if k != "provider_aliases" and k != "description")
@@ -8139,6 +8177,20 @@ class ProxyStartupEvent:
             )
             await proxy_config.get_credentials(prisma_client=prisma_client)
 
+            if redis_usage_cache is not None and proxy_config.config_sync_subscriber is None:
+
+                async def _resync_config_from_db() -> None:
+                    await proxy_config.add_deployment(prisma_client=prisma_client, proxy_logging_obj=proxy_logging_obj)
+
+                async def _resync_credentials_from_db() -> None:
+                    await proxy_config.get_credentials(prisma_client=prisma_client)
+
+                proxy_config.config_sync_subscriber = ConfigSyncSubscriber(
+                    redis_cache=redis_usage_cache,
+                    resync_callbacks=(_resync_config_from_db, _resync_credentials_from_db),
+                )
+                proxy_config.config_sync_subscriber.start()
+
         if store_model_in_db is not True:
             await proxy_config.init_mcp_servers_from_db()
 
@@ -8364,11 +8416,17 @@ class ProxyStartupEvent:
                     verbose_proxy_logger.debug(
                         f"Key rotation background job scheduled every {LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS} seconds (LITELLM_KEY_ROTATION_ENABLED=true)"
                     )
+                    from litellm.constants import KEY_ROTATION_JOB_NAME
+
+                    # Run a first check shortly after startup; otherwise an
+                    # interval job waits a full configured interval (24h by
+                    # default) before the first rotation cycle.
                     scheduler.add_job(
                         key_rotation_manager.process_rotations,
                         "interval",
                         seconds=LITELLM_KEY_ROTATION_CHECK_INTERVAL_SECONDS,
-                        id="key_rotation_job",
+                        id=KEY_ROTATION_JOB_NAME,
+                        next_run_time=datetime.now() + timedelta(seconds=10),
                     )
                 else:
                     verbose_proxy_logger.warning("Key rotation enabled but prisma_client not available")
@@ -8658,6 +8716,88 @@ class ProxyStartupEvent:
 
 
 #### API ENDPOINTS ####
+def _is_real_master_credential(user_api_key_dict: UserAPIKeyAuth) -> bool:
+    """Return true only for the configured master credential, not its role."""
+    from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+
+    return user_api_key_dict.api_key == LITELLM_PROXY_MASTER_KEY_ALIAS
+
+
+def _team_owned_model_candidates(
+    models: List[str], user_api_key_dict: UserAPIKeyAuth, llm_router: Optional[Router]
+) -> List[str]:
+    """Add the bound team's public model names before inference authorization."""
+    if not user_api_key_dict.team_id or llm_router is None:
+        return models
+    from litellm.proxy.auth.model_scope import MODEL_SCOPE_TEAM_ONLY, get_model_scope
+
+    candidates = list(models)
+    for deployment in llm_router.get_model_list() or []:
+        info = deployment.get("model_info") or {}
+        if info.get("team_id") != user_api_key_dict.team_id or get_model_scope(info) != MODEL_SCOPE_TEAM_ONLY:
+            continue
+        public_name = info.get("team_public_model_name") or deployment.get("model_name")
+        if isinstance(public_name, str) and public_name and public_name not in candidates:
+            candidates.append(public_name)
+    return candidates
+
+
+async def _models_callable_by_key(
+    models: List[str], user_api_key_dict: UserAPIKeyAuth, llm_router: Optional[Router]
+) -> List[str]:
+    """Filter public model names using inference's resolved-model authorization."""
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy._types import ProxyException
+
+    callable_models: List[str] = []
+    for model in models:
+        try:
+            await can_key_call_resolved_model(
+                model=model,
+                llm_model_list=None,
+                valid_token=user_api_key_dict,
+                llm_router=llm_router,
+            )
+        except ProxyException:
+            continue
+        callable_models.append(model)
+    return callable_models
+
+
+async def _model_rows_callable_by_key(
+    model_rows: List[Dict[str, Any]],
+    user_api_key_dict: UserAPIKeyAuth,
+    llm_router: Optional[Router],
+) -> List[Dict[str, Any]]:
+    """Apply inference authorization to model-info rows before exposing them."""
+    from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+    from litellm.proxy._types import ProxyException
+
+    callable_rows: List[Dict[str, Any]] = []
+    for row in model_rows:
+        model_info = row.get("model_info") or {}
+        names = []
+        for name in (row.get("model_name"), model_info.get("team_public_model_name")):
+            if isinstance(name, str) and name and name not in names:
+                names.append(name)
+        row_is_callable = False
+        for name in names:
+            try:
+                await can_key_call_resolved_model(
+                    model=name,
+                    llm_model_list=None,
+                    valid_token=user_api_key_dict,
+                    llm_router=llm_router,
+                )
+            except ProxyException:
+                continue
+            row_is_callable = True
+            break
+        if row_is_callable:
+            callable_rows.append(row)
+    return callable_rows
+
+
 @router.get("/v1/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"])
 @router.get(
     "/models", dependencies=[Depends(user_api_key_auth)], tags=["model management"]
@@ -8707,12 +8847,22 @@ async def model_list(
         get_available_models_for_user,
     )
 
-    # Validate scope parameter if provided
+    # A virtual key's administrative role must not let a caller choose another
+    # team's model-list scope. Only the actual master credential may do so.
+    is_master_credential = _is_real_master_credential(user_api_key_dict)
+    if team_id and not is_master_credential:
+        if not user_api_key_dict.team_id or team_id != user_api_key_dict.team_id:
+            raise HTTPException(status_code=403, detail="Key cannot select another team")
+    # Validate scope parameter before applying authorization semantics.
     if scope is not None and scope != "expand":
         raise HTTPException(
             status_code=400,
             detail=f"Invalid scope parameter. Only 'expand' is currently supported. Received: {scope}",
         )
+    if scope == "expand" and not is_master_credential:
+        # Administrative UI permissions must not expand a virtual key's
+        # inference model listing beyond its own authorization context.
+        scope = None
 
     # Check if scope=expand is requested and user has admin privileges
     should_expand_scope = False
@@ -8774,6 +8924,14 @@ async def model_list(
         if hidden_names:
             all_models = [m for m in all_models if m not in hidden_names]
 
+        # `scope=expand` changes the candidate source for management views, but
+        # it must not turn a management credential into an inference grant. Keep
+        # the public OpenAI-compatible model list aligned with the resolved
+        # ownership check, including the real master credential.
+        all_models = await _models_callable_by_key(
+            all_models, user_api_key_dict, llm_router
+        )
+
         # Surface the public team name by default; legacy internal keys via flag.
         # The internal routing key drives the metadata/fallback lookup, while the
         # public name is what the client sees as the model id.
@@ -8810,9 +8968,19 @@ async def model_list(
         user_api_key_cache=user_api_key_cache,
     )
 
+    # Candidate names alone are not grants: resolved inference authorization
+    # below still checks key, team, project and deployment ownership.
+    all_models = _team_owned_model_candidates(all_models, user_api_key_dict, llm_router)
+
     # Hide paused/unhealthy models from the public listing
     if hidden_names:
         all_models = [m for m in all_models if m not in hidden_names]
+
+    # Model-name allowlists alone do not account for deployment ownership. Use
+    # the same resolved-model authorization as inference before advertising a
+    # model to a virtual key; an inaccessible model must not appear selectable.
+    if not is_master_credential:
+        all_models = await _models_callable_by_key(all_models, user_api_key_dict, llm_router)
 
     # Surface the public team name by default; legacy internal keys via flag.
     # The internal routing key drives the metadata/fallback lookup, while the
@@ -8888,8 +9056,11 @@ async def model_info(
         user_api_key_cache=user_api_key_cache,
     )
 
-    # Mirror /v1/models' visibility filter so first-occurrence resolution
-    # cannot land on a deployment the listing had hidden.
+    # Mirror /v1/models' candidate and inference authorization paths for every
+    # credential. The real master credential is management-capable, but under
+    # scheme A it is not an implicit Team-owned inference credential.
+    all_models = _team_owned_model_candidates(all_models, user_api_key_dict, llm_router)
+    all_models = await _models_callable_by_key(all_models, user_api_key_dict, llm_router)
     blocked_names = llm_router.get_fully_blocked_model_names() if llm_router is not None else set()
     unhealthy_names: set[str] = set()
     if healthy_only and llm_router is not None:
@@ -11144,9 +11315,30 @@ def _add_team_models_to_all_models(
     llm_router: Router,
 ) -> Dict[str, Set[str]]:
     """
-    Add team models to all models
+    Add team models to all models while enforcing immutable model ownership scope.
     """
+    from litellm.proxy.auth.model_scope import (
+        MODEL_SCOPE_ORGLESS_PROXY_TEAM,
+        get_model_scope,
+        team_can_use_model_info,
+    )
+
     team_models: Dict[str, Set[str]] = {}
+
+    # Orgless deployments are a default grant to eligible teams, even when
+    # the team has an explicit model allowlist. Never widen the grant to
+    # organization teams or models owned by another team.
+    orgless_deployments = [
+        deployment
+        for deployment in llm_router.get_model_list() or []
+        if get_model_scope(deployment.get("model_info", {})) == MODEL_SCOPE_ORGLESS_PROXY_TEAM
+    ]
+    for team_object in team_db_objects_typed:
+        for deployment in orgless_deployments:
+            model_info = deployment.get("model_info", {})
+            model_id = model_info.get("id")
+            if model_id is not None and team_can_use_model_info(model_info, team_object):
+                team_models.setdefault(model_id, set()).add(team_object.team_id)
 
     for team_object in team_db_objects_typed:
         if (
@@ -11159,23 +11351,17 @@ def _add_team_models_to_all_models(
                     model_id = model.get("model_info", {}).get("id", None)
                     if model_id is None:
                         continue
-                    # if team model id set, check if team id in user_teams
-                    team_model_id = model.get("model_info", {}).get("team_id", None)
-                    can_add_model = False
-                    if team_model_id is None:
-                        can_add_model = True
-                    elif team_model_id in team_object.team_id:
-                        can_add_model = True
-
-                    if can_add_model:
+                    model_info = model.get("model_info", {})
+                    if team_can_use_model_info(model_info, team_object):
                         team_models.setdefault(model_id, set()).add(team_object.team_id)
         else:
             for model_name in team_object.models:
                 _models = llm_router.get_model_list(model_name=model_name, team_id=team_object.team_id)
                 if _models is not None:
                     for model in _models:
-                        model_id = model.get("model_info", {}).get("id", None)
-                        if model_id is not None:
+                        model_info = model.get("model_info", {})
+                        model_id = model_info.get("id", None)
+                        if model_id is not None and team_can_use_model_info(model_info, team_object):
                             team_models.setdefault(model_id, set()).add(team_object.team_id)
     return team_models
 
@@ -11222,6 +11408,8 @@ async def _add_access_group_models_to_team_models(
         row.access_group_id: row.access_model_names or [] for row in access_group_rows
     }
 
+    from litellm.proxy.auth.model_scope import team_can_use_model_info
+
     # Second pass: resolve deployments for each eligible team
     for team_object in eligible_teams:
         model_names: Set[str] = set()
@@ -11232,8 +11420,9 @@ async def _add_access_group_models_to_team_models(
             deployments = llm_router.get_model_list(model_name=model_name, team_id=team_object.team_id)
             if deployments is not None:
                 for deployment in deployments:
-                    model_id = deployment.get("model_info", {}).get("id", None)
-                    if model_id is not None:
+                    model_info = deployment.get("model_info", {})
+                    model_id = model_info.get("id", None)
+                    if model_id is not None and team_can_use_model_info(model_info, team_object):
                         team_models.setdefault(model_id, set()).add(team_object.team_id)
 
     return team_models
@@ -11340,6 +11529,8 @@ async def _populate_team_access_on_models(
                 user_db_object=user_object,
                 llm_router=llm_router,
             )
+    from litellm.proxy.auth.model_scope import get_model_scope
+
     if user_teams is not None:
         team_models = await get_all_team_models(
             user_teams=user_teams,
@@ -11347,24 +11538,38 @@ async def _populate_team_access_on_models(
             llm_router=llm_router,
         )
         for _model in all_models:
-            model_id = _model.get("model_info", {}).get("id", None)
-            team_only_model_id = _model.get("model_info", {}).get("team_id", None)
+            model_info = _model.get("model_info", {})
+            model_id = model_info.get("id", None)
             if model_id is not None:
-                can_use_model = False
-                if team_only_model_id is not None:
-                    team_ids = team_models.get(model_id, [])
-                    if team_ids and team_only_model_id in team_ids:
-                        can_use_model = True
+                team_ids = team_models.get(model_id, [])
+                # A restricted DB model is visible to a non-admin caller only
+                # when one of the caller's own teams was admitted by the hard
+                # ownership check in get_all_team_models(). Do not treat a
+                # missing team_id as global here: that would re-expose
+                # Proxy-Admin-created orgless models to organization teams.
+                if get_model_scope(model_info) is not None and not team_ids:
+                    model_info.pop("access_via_team_ids", None)
                 else:
-                    can_use_model = True
-                if can_use_model:
-                    _model["model_info"]["access_via_team_ids"] = team_models.get(model_id, [])
+                    model_info["access_via_team_ids"] = team_ids
 
     direct_access_model_ids = set(direct_access_models)
     for _model in all_models:
-        model_id = _model.get("model_info", {}).get("id", None)
+        model_info = _model.get("model_info", {})
+        model_id = model_info.get("id", None)
         if model_id is not None:
-            _model["model_info"]["direct_access"] = model_id in direct_access_model_ids
+            # Direct model grants must not bypass an immutable team/organization
+            # scope. This also protects the all-proxy-models sentinel from
+            # granting a caller an orgless or another team's DB deployment.
+            model_info["direct_access"] = (
+                user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
+                or (
+                    model_id in direct_access_model_ids
+                    and (
+                        get_model_scope(model_info) is None
+                        or bool(model_info.get("access_via_team_ids", []))
+                    )
+                )
+            )
 
     return all_models
 
@@ -11888,18 +12093,32 @@ async def _gather_team_accessible_model_ids(
     llm_router: Router,
 ) -> Set[str]:
     """Collect model IDs the team can use from router config and DB."""
+    from litellm.proxy.auth.model_scope import (
+        MODEL_SCOPE_ORGLESS_PROXY_TEAM,
+        get_model_scope,
+        team_can_use_model_info,
+    )
+
     team_accessible_model_ids: Set[str] = set()
     access_groups = llm_router.get_model_access_groups() if llm_router else {}
+    # The default orgless grant also applies to teams with explicit allowlists.
+    for deployment in (llm_router.get_model_list() or []) if llm_router else []:
+        model_info = deployment.get("model_info", {})
+        model_id = model_info.get("id")
+        if (
+            model_id is not None
+            and get_model_scope(model_info) == MODEL_SCOPE_ORGLESS_PROXY_TEAM
+            and team_can_use_model_info(model_info, team_object)
+        ):
+            team_accessible_model_ids.add(model_id)
 
     if not team_object.models or SpecialModelNames.all_proxy_models.value in team_object.models:
         model_list = llm_router.get_model_list() if llm_router else []
         if model_list is not None:
             for model in model_list:
-                model_id = model.get("model_info", {}).get("id", None)
-                if model_id is None:
-                    continue
-                team_model_id = model.get("model_info", {}).get("team_id", None)
-                if team_model_id is None or team_model_id == team_id:
+                model_info = model.get("model_info", {})
+                model_id = model_info.get("id", None)
+                if model_id is not None and team_can_use_model_info(model_info, team_object):
                     team_accessible_model_ids.add(model_id)
     else:
         resolved_model_names: Set[str] = set()
@@ -11913,8 +12132,9 @@ async def _gather_team_accessible_model_ids(
             _models = llm_router.get_model_list(model_name=model_name, team_id=team_id) if llm_router else []
             if _models is not None:
                 for model in _models:
-                    model_id = model.get("model_info", {}).get("id", None)
-                    if model_id is not None:
+                    model_info = model.get("model_info", {})
+                    model_id = model_info.get("id", None)
+                    if model_id is not None and team_can_use_model_info(model_info, team_object):
                         team_accessible_model_ids.add(model_id)
 
     try:
@@ -11924,7 +12144,9 @@ async def _gather_team_accessible_model_ids(
                 where={"model_name": {"in": _resolved_names}}
             )
             for db_model in db_models:
-                if db_model.model_id:
+                model_info = db_model.model_info if isinstance(db_model.model_info, dict) else {}
+                model_info = {**model_info, "db_model": True}
+                if db_model.model_id and team_can_use_model_info(model_info, team_object):
                     team_accessible_model_ids.add(db_model.model_id)
     except Exception as e:
         verbose_proxy_logger.debug(f"Error querying database models for team {team_id}: {str(e)}")
@@ -12015,10 +12237,14 @@ async def _filter_models_by_team_id(
     # (the admin path sets it on every non-team model) and must NOT widen the
     # team's visible set, otherwise selecting a team in the UI still shows
     # every public model the admin can call.
+    from litellm.proxy.auth.model_scope import team_can_use_model_info
+
     filtered_models = []
     for _model in all_models:
         model_info = _model.get("model_info", {})
         model_id = model_info.get("id", None)
+        if not team_can_use_model_info(model_info, team_object):
+            continue
 
         # BYOK rows owned by this team are always accessible to it, even if
         # they haven't been re-added to team.models for some reason.
@@ -12101,7 +12327,11 @@ async def model_info_v2(
     modelId: Optional[str] = fastapi.Query(None, description="Search for a specific model by its unique ID"),
     teamId: Optional[str] = fastapi.Query(
         None,
-        description="Filter models by team ID. Returns models with direct_access=True or teamId in access_via_team_ids",
+        description="Filter models by team ID. Returns only models inside that team's ownership scope",
+    ),
+    personalOnly: Optional[bool] = fastapi.Query(
+        False,
+        description="Return only non-database models directly assigned to the caller; team-scoped DB models are excluded",
     ),
     sortBy: Optional[str] = fastapi.Query(
         None,
@@ -12158,6 +12388,16 @@ async def model_info_v2(
     ```
     """
     global llm_model_list, general_settings, user_config_file_path, proxy_config, llm_router
+
+    # Direct Python callers receive FastAPI Query objects for omitted optional
+    # parameters. Normalize them to their HTTP defaults before applying access
+    # controls so a Query object cannot accidentally enable a code path.
+    if not isinstance(user_models_only, bool):
+        user_models_only = False
+    if not isinstance(include_team_models, bool):
+        include_team_models = False
+    if not isinstance(personalOnly, bool):
+        personalOnly = False
 
     # Return empty data array when no models are configured (graceful handling for fresh installs)
     if llm_router is None or not llm_router.model_list:
@@ -12218,13 +12458,54 @@ async def model_info_v2(
             prisma_client=prisma_client,
         )
 
-    if include_team_models:
+    # Only the real master credential may receive the unfiltered global view.
+    # A virtual key can carry a Proxy Admin role for management operations, but
+    # that role must not expose deployments owned by other teams here.
+    is_master_credential = _is_real_master_credential(user_api_key_dict)
+    if include_team_models or personalOnly or not is_master_credential:
+        # Personal filtering relies on the same server-side access enrichment
+        # as the normal team-aware list path. Do not let API callers receive an
+        # empty or under-enriched result merely because they omitted the
+        # internal include_team_models flag.
         all_models = await get_all_team_and_direct_access_models(
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
             llm_router=llm_router,
             all_models=all_models,
         )
+
+    if personalOnly:
+        from litellm.proxy.auth.model_scope import get_model_scope
+
+        all_models = [
+            item
+            for item in all_models
+            if item.get("model_info", {}).get("direct_access", False)
+            and get_model_scope(item.get("model_info", {})) is None
+            and not item.get("model_info", {}).get("access_via_team_ids", [])
+        ]
+        search_total_count = len(all_models)
+
+    # Single-ID lookups are an IDOR vector if they skip the list-path filters.
+    # Always drop other teams' BYOK rows. Virtual keys also get the accessible-model
+    # filter even when `include_team_models` is omitted; only the real master keeps global view.
+    if modelId is not None:
+        allowed_team_ids = await _get_caller_byok_team_scope(
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
+        all_models = [
+            model
+            for model in all_models
+            if not _byok_row_outside_caller_teams(model.get("model_info") or {}, allowed_team_ids)
+        ]
+        if allowed_team_ids is not None and not include_team_models:
+            all_models = await get_all_team_and_direct_access_models(
+                user_api_key_dict=user_api_key_dict,
+                prisma_client=prisma_client,
+                llm_router=llm_router,
+                all_models=all_models,
+            )
 
     # Fill in model info based on config.yaml and litellm model_prices_and_context_window.json
     # This must happen before teamId filtering so that direct_access and access_via_team_ids are populated
@@ -12234,6 +12515,16 @@ async def model_info_v2(
             debug=debug if debug is not None else False,
             llm_router=llm_router,
         )
+
+    # Keep model-info results consistent with /v1/models and inference for
+    # virtual keys. The real master credential retains the full management
+    # inventory here; its Team-owned inference restriction is enforced by the
+    # data-plane authorization path and by /v1/models.
+    if not is_master_credential:
+        all_models = await _model_rows_callable_by_key(
+            all_models, user_api_key_dict, llm_router
+        )
+        search_total_count = len(all_models)
 
     # Apply teamId filter if provided
     if teamId is not None and teamId.strip():
@@ -12955,6 +13246,17 @@ async def model_info_v1(
             )
         _deployment_info_dict = _get_proxy_model_info(model=deployment_info.model_dump(exclude_none=True))
         single_model_list: List[dict] = [_deployment_info_dict]
+        # Single-ID lookups must not leak other teams' BYOK metadata, and must
+        # not depend on the client passing include_team_models=true.
+        allowed_team_ids = await _get_caller_byok_team_scope(
+            user_api_key_dict=user_api_key_dict,
+            prisma_client=prisma_client,
+        )
+        single_model_list = [
+            model
+            for model in single_model_list
+            if not _byok_row_outside_caller_teams(model.get("model_info") or {}, allowed_team_ids)
+        ]
         if prisma_client is not None:
             single_model_list = await _populate_team_access_on_models(
                 user_api_key_dict=user_api_key_dict,
@@ -12962,7 +13264,7 @@ async def model_info_v1(
                 llm_router=llm_router,
                 all_models=single_model_list,
             )
-            if include_team_models:
+            if allowed_team_ids is not None:
                 single_model_list = _filter_models_to_user_accessible(single_model_list)
             if teamId is not None and teamId.strip():
                 single_model_list = await _filter_models_by_team_id(
@@ -13036,6 +13338,39 @@ async def model_info_v1(
     return {"data": all_models}
 
 
+def _team_byok_internal_names(
+    llm_router: Router,
+    allowed_team_ids: Optional[Set[str]],
+) -> List[str]:
+    """Internal routing keys for Team-associated deployments the caller may list.
+
+    Team-associated rows live under ``model_name_{team_id}_{uuid}`` and are
+    omitted by ``Router.get_model_names()`` when ``team_id`` is unset (the
+    proxy-admin Dashboard path).  ``allowed_team_ids is None`` means unscoped
+    admin: include every Team BYOK row so Team fallback selectors can pick
+    the associated public names.  A returned set (including empty) stays
+    closed to other Teams.
+    """
+    names: List[str] = []
+    for deployment in llm_router.model_list or []:
+        if not isinstance(deployment, dict):
+            continue
+        model_info = deployment.get("model_info") or {}
+        team_id = model_info.get("team_id")
+        internal_name = deployment.get("model_name")
+        public_name = model_info.get("team_public_model_name")
+        if not (
+            isinstance(team_id, str)
+            and isinstance(internal_name, str)
+            and isinstance(public_name, str)
+            and internal_name.startswith(f"model_name_{team_id}_")
+        ):
+            continue
+        if allowed_team_ids is None or team_id in allowed_team_ids:
+            names.append(internal_name)
+    return names
+
+
 def _normalize_team_model_lookup_names(
     model_names: List[str],
     llm_router: Router,
@@ -13046,11 +13381,14 @@ def _normalize_team_model_lookup_names(
     ``get_available_models_for_user`` returns the public alias for Team BYOK
     rows, while ``Router.get_model_group_info`` is indexed by the internal
     ``model_name_{team_id}_{uuid}`` key.  Resolve only Team IDs already
-    authorized for this caller; never use an unrestricted public-name lookup.
+    authorized for this caller; never use an unrestricted public-name lookup
+    for a scoped caller.  ``allowed_team_ids is None`` means unscoped admin
+    and may resolve every Team BYOK row.
     """
-    if not model_names or allowed_team_ids is None:
+    if not model_names:
         return model_names
 
+    unscoped = allowed_team_ids is None
     public_to_internal: Dict[str, str] = {}
     team_internal_names: Set[str] = set()
     team_public_names: Set[str] = set()
@@ -13070,7 +13408,7 @@ def _normalize_team_model_lookup_names(
         ):
             team_internal_names.add(internal_name)
             team_public_names.add(public_name)
-            if team_id in allowed_team_ids:
+            if unscoped or team_id in allowed_team_ids:
                 public_to_internal.setdefault(public_name, internal_name)
         elif isinstance(internal_name, str):
             global_names.add(internal_name)
@@ -13332,78 +13670,88 @@ async def model_group_info(
     # models plus the caller's Team/direct-access deployments, but this must
     # not change the inference helper's semantics.  Build that extra display
     # set only here and keep it restricted by the existing Team-access helper.
-    if user_api_key_dict.user_role not in (
-        LitellmUserRoles.PROXY_ADMIN,
-        LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY,
-    ):
-        # Database-backed Team/direct-access discovery is optional for this
-        # display endpoint, but Team scoping is not. When Prisma is absent,
-        # skip only the DB expansion and still normalize/filter the router
-        # names using the caller's verifiable key Team.
-        team_and_direct_models = []
-        if prisma_client is not None:
-            try:
-                team_and_direct_models = await get_all_team_and_direct_access_models(
-                    user_api_key_dict=user_api_key_dict,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                    all_models=copy.deepcopy(llm_router.model_list),
-                )
-            except Exception:
-                # A failed Team lookup must fail closed. Keep the generic
-                # already-authorized list, but never replace it with router-wide
-                # model names as a recovery path.
-                verbose_proxy_logger.exception(
-                    "Failed to resolve Team models for /model_group/info"
-                )
-                team_and_direct_models = []
-
-        display_model_names = [
-            model_name
-            for model_name in (
-                model.get("model_name") for model in team_and_direct_models
+    #
+    # Proxy Admin is unscoped (`allowed_team_ids is None`) so they can still
+    # configure Team-overlay fallbacks against Team-associated public names.
+    # Non-admin callers stay closed to other Teams.  Inference paths are
+    # unchanged: a Team-associated deployment is still only routable by that
+    # Team.
+    team_and_direct_models = []
+    if prisma_client is not None:
+        try:
+            team_and_direct_models = await get_all_team_and_direct_access_models(
+                user_api_key_dict=user_api_key_dict,
+                prisma_client=prisma_client,
+                llm_router=llm_router,
+                all_models=copy.deepcopy(llm_router.model_list),
             )
-            if isinstance(model_name, str)
-        ]
+        except Exception:
+            # A failed Team lookup must fail closed. Keep the generic
+            # already-authorized list, but never replace it with router-wide
+            # model names as a recovery path.
+            verbose_proxy_logger.exception(
+                "Failed to resolve Team models for /model_group/info"
+            )
+            team_and_direct_models = []
 
-        # A Dashboard session may be backed by a Team key (user_id is None).
-        # The generic inference helper returns the key's public allowlist, but
-        # cannot discover the internal routing key from that public name. Add
-        # only deployments belonging to the key's bound Team and allowlist.
-        key_team_id = user_api_key_dict.team_id
-        key_team_models = set(user_api_key_dict.team_models or [])
-        if key_team_id and key_team_models:
-            for deployment in llm_router.model_list:
-                model_info = deployment.get("model_info") or {}
-                if model_info.get("team_id") != key_team_id:
-                    continue
-                internal_name = deployment.get("model_name")
-                public_name = model_info.get("team_public_model_name")
-                if (
-                    internal_name in key_team_models
-                    or public_name in key_team_models
-                    or SpecialModelNames.all_team_models.value in key_team_models
-                ):
-                    if isinstance(internal_name, str):
-                        display_model_names.append(internal_name)
-
-        # DB-derived access is best-effort for this management listing. If a
-        # query fails, retain only the already-authorized generic list; never
-        # fall back to the complete router model list.
-        all_models_str = list(dict.fromkeys([*all_models_str, *display_model_names]))
-
-        # The generic helper may return a Team public alias, but the router
-        # metadata index uses the internal routing key. Resolve aliases only
-        # against the caller's effective Team scope before the metadata lookup.
-        allowed_team_ids = await _get_caller_byok_team_scope(
-            user_api_key_dict=user_api_key_dict,
-            prisma_client=prisma_client,
+    display_model_names = [
+        model_name
+        for model_name in (
+            model.get("model_name") for model in team_and_direct_models
         )
-        all_models_str = _normalize_team_model_lookup_names(
-            model_names=all_models_str,
+        if isinstance(model_name, str)
+    ]
+
+    # A Dashboard session may be backed by a Team key (user_id is None).
+    # The generic inference helper returns the key's public allowlist, but
+    # cannot discover the internal routing key from that public name. Add
+    # only deployments belonging to the key's bound Team and allowlist.
+    key_team_id = user_api_key_dict.team_id
+    key_team_models = set(user_api_key_dict.team_models or [])
+    if key_team_id and key_team_models:
+        for deployment in llm_router.model_list:
+            model_info = deployment.get("model_info") or {}
+            if model_info.get("team_id") != key_team_id:
+                continue
+            internal_name = deployment.get("model_name")
+            public_name = model_info.get("team_public_model_name")
+            if (
+                internal_name in key_team_models
+                or public_name in key_team_models
+                or SpecialModelNames.all_team_models.value in key_team_models
+            ):
+                if isinstance(internal_name, str):
+                    display_model_names.append(internal_name)
+
+    allowed_team_ids = await _get_caller_byok_team_scope(
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    )
+    # Router.get_model_names() hides Team-associated rows unless a matching
+    # team_id is passed.  That is correct for inference, but Admin/Team
+    # fallback selectors need the associated public names.  Inject only the
+    # caller's authorized (or unscoped-admin) internal routing keys.
+    display_model_names.extend(
+        _team_byok_internal_names(
             llm_router=llm_router,
             allowed_team_ids=allowed_team_ids,
         )
+    )
+
+    # DB-derived access is best-effort for this management listing. If a
+    # query fails, retain only the already-authorized generic list plus the
+    # scoped Team BYOK keys above; never fall back to the complete router
+    # model list.
+    all_models_str = list(dict.fromkeys([*all_models_str, *display_model_names]))
+
+    # The generic helper may return a Team public alias, but the router
+    # metadata index uses the internal routing key. Resolve aliases only
+    # against the caller's effective Team scope before the metadata lookup.
+    all_models_str = _normalize_team_model_lookup_names(
+        model_names=all_models_str,
+        llm_router=llm_router,
+        allowed_team_ids=allowed_team_ids,
+    )
 
     model_groups: List[ModelGroupInfoProxy] = _get_model_group_info(
         llm_router=llm_router,
@@ -16554,6 +16902,7 @@ app.include_router(model_management_router)
 app.include_router(model_access_group_management_router)
 app.include_router(tag_management_router)
 app.include_router(workflow_management_router)
+app.include_router(xhub_audit_log_router)
 app.include_router(memory_router)
 app.include_router(plugin_router)
 app.include_router(cost_tracking_settings_router)
