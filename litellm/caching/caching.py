@@ -305,6 +305,68 @@ class Cache:
         "user_api_key_org_id",
     )
 
+    def _get_exact_cache_caller_partition(self, kwargs: dict) -> Optional[str]:
+        """Return a server-authenticated partition for exact response caching.
+
+        The proxy stores ``user_api_key_auth`` in ``litellm_metadata`` after
+        authentication.  We deliberately do not derive this partition from
+        client-controlled ``metadata.user_api_key_*`` fields: a caller must
+        present the server-side auth object and a virtual-key marker.  Direct
+        LiteLLM library calls without proxy auth retain the historical shared
+        cache behavior.
+        """
+        if self._is_semantic_cache():
+            return None
+
+        metadata_buckets = (
+            kwargs.get("litellm_metadata"),
+            kwargs.get("metadata"),
+            (kwargs.get("litellm_params") or {}).get("metadata"),
+        )
+        auth = None
+        for bucket in metadata_buckets:
+            if isinstance(bucket, dict) and bucket.get("user_api_key_auth") is not None:
+                auth = bucket["user_api_key_auth"]
+                break
+        if auth is None or not bool(getattr(auth, "via_virtual_key", False)):
+            return None
+
+        api_key = getattr(auth, "api_key", None)
+        if not isinstance(api_key, str) or not api_key:
+            return None
+        team_id = getattr(auth, "team_id", None) or "global"
+        org_id = getattr(auth, "org_id", None) or "orgless"
+        # api_key is already the proxy's stable hash/alias at this stage; hash
+        # the composite again so no credential-shaped value enters Redis keys.
+        partition_material = f"org:{org_id}|team:{team_id}|key:{api_key}"
+        return hashlib.sha256(partition_material.encode("utf-8")).hexdigest()[:32]
+
+    @staticmethod
+    def _scope_exact_cache_key(cache_key: str, partition: Optional[str]) -> str:
+        if partition is None or cache_key.endswith(f":caller:{partition}"):
+            return cache_key
+        return f"{cache_key}:caller:{partition}"
+
+    def _get_stamped_exact_cache_partition(self, kwargs: dict) -> Optional[str]:
+        for bucket_name in ("litellm_metadata", "metadata"):
+            bucket = kwargs.get(bucket_name)
+            if isinstance(bucket, dict):
+                partition = bucket.get("user_api_key_exact_cache_partition")
+                if isinstance(partition, str):
+                    return partition
+        return None
+
+    def _resolve_cache_key(self, kwargs: dict) -> Optional[str]:
+        partition = None if self._is_semantic_cache() else self._get_stamped_exact_cache_partition(kwargs)
+        if partition == "":
+            return None
+        if "cache_key" in kwargs:
+            cache_key = kwargs["cache_key"]
+            if cache_key is None:
+                return None
+            return self._scope_exact_cache_key(str(cache_key), partition)
+        return self.get_cache_key(**kwargs)
+
     def _is_semantic_cache(self) -> bool:
         return self.type in (
             LiteLLMCacheType.REDIS_SEMANTIC,
@@ -341,8 +403,12 @@ class Cache:
 
         preset_cache_key = self._get_preset_cache_key_from_kwargs(**kwargs)
         if preset_cache_key is not None:
-            verbose_logger.debug("\nReturning preset cache key: %s", preset_cache_key)
-            return preset_cache_key
+            scoped_preset_cache_key = self._scope_exact_cache_key(
+                preset_cache_key,
+                self._get_exact_cache_caller_partition(kwargs),
+            )
+            verbose_logger.debug("\nReturning preset cache key: %s", scoped_preset_cache_key)
+            return scoped_preset_cache_key
 
         combined_kwargs = ModelParamHelper._get_all_llm_api_params()
         litellm_param_kwargs = all_litellm_params
@@ -367,6 +433,10 @@ class Cache:
 
         hashed_cache_key = Cache._get_hashed_cache_key(cache_key)
         hashed_cache_key = self._add_namespace_to_cache_key(hashed_cache_key, **kwargs)
+        hashed_cache_key = self._scope_exact_cache_key(
+            hashed_cache_key,
+            self._get_exact_cache_caller_partition(kwargs),
+        )
         verbose_logger.debug(
             "\nCreated cache key: %s (source material length: %d)",
             hashed_cache_key,
@@ -582,10 +652,7 @@ class Cache:
         try:  # never block execution
             if self.should_use_cache(**kwargs) is not True:
                 return
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 cache_control_args: DynamicCacheControl = kwargs.get("cache", {})
                 max_age = cache_control_args.get("s-maxage") or cache_control_args.get("s-max-age") or float("inf")
@@ -614,10 +681,7 @@ class Cache:
             if self.should_use_cache(**kwargs) is not True:
                 return
 
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 cache_control_args = kwargs.get("cache", {})
                 max_age = cache_control_args.get("s-max-age", cache_control_args.get("s-maxage", float("inf")))
@@ -635,10 +699,7 @@ class Cache:
         Common implementation across sync + async add_cache functions
         """
         try:
-            if "cache_key" in kwargs:
-                cache_key = kwargs["cache_key"]
-            else:
-                cache_key = self.get_cache_key(**kwargs)
+            cache_key = self._resolve_cache_key(kwargs)
             if cache_key is not None:
                 if isinstance(result, BaseModel):
                     result = result.model_dump_json()
@@ -884,6 +945,8 @@ class Cache:
         If cache is default_on then this is True
         If cache is default_off then this is only true when user has opted in to use cache
         """
+        if not self._is_semantic_cache() and self._get_stamped_exact_cache_partition(kwargs) == "":
+            return False
         if self.mode == CacheMode.default_on:
             return True
 

@@ -65,6 +65,11 @@ DEFAULT_IMAGE_HEIGHT = int(os.getenv("DEFAULT_IMAGE_HEIGHT", 300))
 # Maps to OpenAI's 50 MB payload limit - requests with images exceeding this size will be rejected
 # Set MAX_IMAGE_URL_DOWNLOAD_SIZE_MB=0 to disable image URL handling entirely
 MAX_IMAGE_URL_DOWNLOAD_SIZE_MB = float(os.getenv("MAX_IMAGE_URL_DOWNLOAD_SIZE_MB", 50))
+# Exact response-cache partition stamped by the authenticated proxy request.
+EXACT_CACHE_PARTITION_METADATA_KEY = "user_api_key_exact_cache_partition"
+# Empty partition means a proxy request has no stable caller identity; exact-cache use is withheld.
+EXACT_CACHE_NO_PARTITION = ""
+
 MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB = int(
     os.getenv("MAX_SIZE_PER_ITEM_IN_MEMORY_CACHE_IN_KB", 1024)
 )  # 1MB = 1024KB

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import hashlib
 import json
 import re
 import time
@@ -14,6 +15,8 @@ import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm.constants import (
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY,
@@ -55,6 +58,10 @@ _EXPLICIT_SESSION_HEADERS = frozenset({"x-litellm-trace-id", "x-litellm-session-
 _SESSION_ID_VALUE_RE = re.compile(r"^[a-zA-Z0-9_\-]{8,}$")
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
+    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
 
 
 def _stampable_key_hash(user_api_key_dict: UserAPIKeyAuth) -> str | None:
@@ -1605,6 +1612,21 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         _metadata_variable_name=_metadata_variable_name,
     )
+    # Stamp exact-cache scope only from proxy-validated identity.  A request
+    # without a stable virtual-key identity gets an explicit empty marker so
+    # cache reads/writes are withheld instead of falling into a shared bucket.
+    stampable_key = _stampable_key_hash(user_api_key_dict)
+    if stampable_key is None:
+        exact_cache_partition = EXACT_CACHE_NO_PARTITION
+    else:
+        exact_cache_partition = _exact_cache_partition_digest(
+            (
+                getattr(user_api_key_dict, "org_id", None),
+                getattr(user_api_key_dict, "team_id", None),
+                stampable_key,
+            )
+        )
+    data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = exact_cache_partition
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
