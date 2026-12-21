@@ -90,8 +90,9 @@ async def test_handle_lpop_count_for_older_redis_versions(monkeypatch):
     # Create RedisCache instance
     redis_cache = RedisCache()
 
-    # Create a mock pipeline
-    mock_pipeline = AsyncMock()
+    # Pipeline commands enqueue synchronously; only execute is awaitable.
+    mock_pipeline = MagicMock()
+    mock_pipeline.execute = AsyncMock()
     # Set up execute to return different values each time
     mock_pipeline.execute.side_effect = [
         [b"value1"],  # First execute returns first value
