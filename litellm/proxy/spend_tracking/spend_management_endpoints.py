@@ -1874,37 +1874,28 @@ async def ui_view_spend_logs(
             )
         permitted_team_ids: List[str] | None = None
         if not is_request_id_lookup and not is_admin_view:
+            caller_user_id, permitted_team_ids = await _get_non_admin_spend_log_scope(
+                prisma_client=prisma_client,
+                user_api_key_dict=user_api_key_dict,
+            )
             if team_id is not None:
-                can_view_team = await _can_team_member_view_log(
-                    prisma_client=prisma_client,
-                    user_api_key_dict=user_api_key_dict,
-                    team_id=team_id,
-                )
-                if not can_view_team:
+                if team_id not in permitted_team_ids:
                     raise HTTPException(
                         status_code=status.HTTP_403_FORBIDDEN,
                         detail={"error": "Not authorized to view team spend for team_id={}".format(team_id)},
                     )
                 where_conditions["team_id"] = team_id
                 where_conditions.pop("user", None)
+            elif permitted_team_ids:
+                where_conditions.pop("user", None)
+                where_conditions["OR"] = [
+                    {"user": caller_user_id},
+                    {"team_id": {"in": permitted_team_ids}},
+                ]
+                where_conditions.pop("team_id", None)
             else:
-                if _can_user_view_spend_log(user_api_key_dict=user_api_key_dict):
-                    try:
-                        permitted_team_ids = await _get_permitted_team_ids_for_spend_logs(
-                            prisma_client=prisma_client,
-                            user_api_key_dict=user_api_key_dict,
-                        )
-                    except Exception:
-                        permitted_team_ids = []
-                    if permitted_team_ids:
-                        where_conditions.pop("user", None)
-                        where_conditions["OR"] = [
-                            {"user": user_api_key_dict.user_id},
-                            {"team_id": {"in": permitted_team_ids}},
-                        ]
-                    else:
-                        where_conditions["user"] = user_api_key_dict.user_id
-                    where_conditions.pop("team_id", None)
+                where_conditions["user"] = caller_user_id
+                where_conditions.pop("team_id", None)
         # Calculate skip value for pagination
         skip = (page - 1) * page_size
 
@@ -2338,6 +2329,17 @@ async def view_spend_logs(
                 "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
             )
         spend_logs = []
+        is_admin_view = _is_admin_view_safe(user_api_key_dict=user_api_key_dict)
+        caller_user_id: str | None = None
+        permitted_team_ids: List[str] = []
+        if not is_admin_view:
+            caller_user_id, permitted_team_ids = await _get_non_admin_spend_log_scope(
+                prisma_client=prisma_client,
+                user_api_key_dict=user_api_key_dict,
+            )
+            # Client-supplied user_id is never trusted to widen the scope.
+            user_id = caller_user_id
+
         if (
             start_date is not None
             and isinstance(start_date, str)
@@ -2368,6 +2370,12 @@ async def view_spend_logs(
                 filter_query["request_id"] = request_id  # type: ignore
             if user_id is not None and isinstance(user_id, str):
                 filter_query["user"] = user_id  # type: ignore
+            if not is_admin_view and permitted_team_ids:
+                filter_query["OR"] = [
+                    {"user": caller_user_id},
+                    {"team_id": {"in": permitted_team_ids}},
+                ]
+                filter_query.pop("user", None)
 
             # Check if user wants unsummarized data
             if not summarize:
@@ -2446,6 +2454,12 @@ async def view_spend_logs(
                 scoped_filter["request_id"] = request_id
             if user_id is not None and isinstance(user_id, str):
                 scoped_filter["user"] = user_id
+            if not is_admin_view and permitted_team_ids:
+                scoped_filter["OR"] = [
+                    {"user": caller_user_id},
+                    {"team_id": {"in": permitted_team_ids}},
+                ]
+                scoped_filter.pop("user", None)
 
             if not scoped_filter:
                 spend_logs = await prisma_client.get_data(
@@ -3348,6 +3362,9 @@ async def ui_view_session_spend_logs(
                 prisma_client=prisma_client,
                 user_api_key_dict=user_api_key_dict,
             )
+            # Preserve the safe empty response for legacy/custom scope
+            # resolvers that explicitly return no principal; the built-in
+            # resolver rejects missing identity before reaching this branch.
             if not caller_user_id and not permitted_team_ids:
                 return {
                     "data": [],
@@ -3627,16 +3644,21 @@ async def _can_team_member_view_log(
 def _can_user_view_spend_log(user_api_key_dict: UserAPIKeyAuth) -> bool:
     """
     Check if the requesting user can view their own spend logs.
+
+    This is deliberately strict: a missing role or user id is not an
+    authenticated spend-log principal and must never fall through to an
+    unscoped query.
     """
-    user_role = user_api_key_dict.user_role
-    user_id = user_api_key_dict.user_id
+    user_role = getattr(user_api_key_dict, "user_role", None)
+    user_id = getattr(user_api_key_dict, "user_id", None)
     return (
         user_role
         in (
             LitellmUserRoles.INTERNAL_USER,
             LitellmUserRoles.INTERNAL_USER_VIEW_ONLY,
         )
-        and user_id is not None
+        and isinstance(user_id, str)
+        and bool(user_id)
     )
 
 
@@ -3647,20 +3669,61 @@ async def _get_non_admin_spend_log_scope(
     """
     Return ``(caller_user_id, permitted_team_ids)`` for non-admin spend queries.
 
-    Missing identity with no permitted teams is fail-closed: callers must not
-    see other tenants' session or request logs.
+    Authorization resolution is fail-closed.  Missing identity/role and an
+    unavailable team grant lookup are denied instead of being represented as
+    an empty list that callers might accidentally treat as an unrestricted
+    query.
     """
     caller_user_id = getattr(user_api_key_dict, "user_id", None)
-    permitted_team_ids: List[str] = []
-    if _can_user_view_spend_log(user_api_key_dict=user_api_key_dict):
-        try:
-            permitted_team_ids = await _get_permitted_team_ids_for_spend_logs(
-                prisma_client=prisma_client,
-                user_api_key_dict=user_api_key_dict,
-            )
-        except Exception:
-            permitted_team_ids = []
+    user_role = getattr(user_api_key_dict, "user_role", None)
+    if user_role is None or not isinstance(caller_user_id, str) or not caller_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "A verified user identity is required to view spend logs"},
+        )
+    if not _can_user_view_spend_log(user_api_key_dict=user_api_key_dict):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Not authorized to view spend logs"},
+        )
+    try:
+        permitted_team_ids = await _get_permitted_team_ids_for_spend_logs(
+            prisma_client=prisma_client,
+            user_api_key_dict=user_api_key_dict,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": "Unable to resolve spend-log authorization"},
+        ) from exc
     return caller_user_id, permitted_team_ids
+
+
+async def _assert_spend_log_row_in_scope(
+    prisma_client,
+    user_api_key_dict: UserAPIKeyAuth,
+    row: Any,
+    *,
+    request_id: str | None = None,
+) -> None:
+    """Verify one spend-log row against the canonical non-admin scope."""
+    if _is_admin_view_safe(user_api_key_dict=user_api_key_dict):
+        return
+
+    caller_user_id, permitted_team_ids = await _get_non_admin_spend_log_scope(
+        prisma_client=prisma_client,
+        user_api_key_dict=user_api_key_dict,
+    )
+    if row.user is not None and row.user == caller_user_id:
+        return
+    if row.team_id is not None and row.team_id in permitted_team_ids:
+        return
+
+    suffix = f" for request_id={request_id}" if request_id is not None else ""
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": f"Not authorized to view spend log{suffix}"},
+    )
 
 
 async def _assert_user_can_view_request_id(
@@ -3668,34 +3731,18 @@ async def _assert_user_can_view_request_id(
     user_api_key_dict: UserAPIKeyAuth,
     request_id: str,
 ) -> None:
-    """
-    Verify the requesting non-admin user is allowed to view this spend-log row.
-    Allowed when the log belongs to the user directly, or to one of their
-    permitted teams (admin or ``/spend/logs`` permission).
-    Raises HTTP 403 if not.
-    """
+    """Verify a request-id row before reading its heavy response payload."""
     row = await SpendLogsRepository(prisma_client).table.find_unique(
         where={"request_id": request_id},
         include=None,
     )
     if row is None:
         return
-
-    if row.user is not None and row.user == user_api_key_dict.user_id:
-        return
-
-    if row.team_id:
-        can_view = await _can_team_member_view_log(
-            prisma_client=prisma_client,
-            user_api_key_dict=user_api_key_dict,
-            team_id=row.team_id,
-        )
-        if can_view:
-            return
-
-    raise HTTPException(
-        status_code=status.HTTP_403_FORBIDDEN,
-        detail={"error": "Not authorized to view spend log for request_id={}".format(request_id)},
+    await _assert_spend_log_row_in_scope(
+        prisma_client=prisma_client,
+        user_api_key_dict=user_api_key_dict,
+        row=row,
+        request_id=request_id,
     )
 
 
