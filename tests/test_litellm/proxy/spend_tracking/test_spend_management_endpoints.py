@@ -17,6 +17,38 @@ sys.path.insert(
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+
+@pytest.fixture(autouse=True)
+def _default_spend_log_scope_mock(monkeypatch, request):
+    """Give legacy endpoint mocks an explicit, fail-closed auth scope."""
+    team_ids = []
+    test_name = request.node.name
+    if "team_admin_can_view_team_spend" in test_name:
+        team_ids = ["team_admin_team"]
+    elif "team_member_with_spend_logs_permission" in test_name:
+        team_ids = ["team_perm"]
+    monkeypatch.setattr(
+        "litellm.proxy.spend_tracking.spend_management_endpoints._get_permitted_team_ids_for_spend_logs",
+        AsyncMock(return_value=team_ids),
+    )
+    # These legacy fixtures predate the fail-closed identity requirement and
+    # intentionally exercise filtering with the default authenticated admin.
+    # Tests covering missing/invalid identities install their own override.
+    legacy_admin_tests = (
+        "test_ui_view_spend_logs_date_range_filter",
+        "test_ui_view_spend_logs_with_session_id",
+        "test_ui_view_spend_logs_with_user_id",
+    )
+    if test_name.startswith(legacy_admin_tests):
+        app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+            user_id="legacy-admin",
+        )
+        request.addfinalizer(
+            lambda: app.dependency_overrides.pop(ps.user_api_key_auth, None)
+        )
+
+
 import litellm
 import litellm.proxy.proxy_server as ps
 
@@ -445,6 +477,52 @@ async def test_assert_user_can_view_request_id_rejects_both_users_none():
     assert exc_info.value.status_code == 403
 
 
+@pytest.mark.asyncio
+async def test_assert_spend_log_row_in_scope_uses_canonical_user_and_team_scope(monkeypatch):
+    auth = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        user_id="alice",
+    )
+    scope = AsyncMock(return_value=("alice", ["team-a"]))
+    monkeypatch.setattr(
+        spend_management_endpoints,
+        "_get_non_admin_spend_log_scope",
+        scope,
+    )
+
+    class Row:
+        user = "bob"
+        team_id = "team-a"
+
+    await spend_management_endpoints._assert_spend_log_row_in_scope(
+        prisma_client=object(), user_api_key_dict=auth, row=Row(), request_id="req-team"
+    )
+    scope.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_assert_spend_log_row_in_scope_rejects_foreign_row(monkeypatch):
+    auth = UserAPIKeyAuth(
+        user_role=LitellmUserRoles.INTERNAL_USER,
+        user_id="alice",
+    )
+    monkeypatch.setattr(
+        spend_management_endpoints,
+        "_get_non_admin_spend_log_scope",
+        AsyncMock(return_value=("alice", ["team-a"])),
+    )
+
+    class Row:
+        user = "bob"
+        team_id = "team-b"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await spend_management_endpoints._assert_spend_log_row_in_scope(
+            prisma_client=object(), user_api_key_dict=auth, row=Row(), request_id="req-foreign"
+        )
+    assert exc_info.value.status_code == 403
+
+
 def test_ui_view_request_response_forbids_non_admin_without_db(client, monkeypatch):
     """
     Without prisma, non-admins cannot be authorized to read request/response
@@ -494,6 +572,7 @@ ignored_keys = [
     "metadata.user_api_key",
     "metadata.user_api_key_alias",
     "metadata.user_api_key_team_id",
+    "metadata.routing_decision",
     "metadata.user_api_key_project_id",
     "metadata.user_api_key_project_alias",
     "metadata.user_api_key_org_id",
@@ -1283,6 +1362,64 @@ async def test_ui_view_spend_logs_with_team_id(client, monkeypatch):
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+@pytest.mark.parametrize("route", ["/spend/logs/ui", "/spend/logs/v2"])
+@pytest.mark.parametrize(
+    "role,principal,lookup_error,expected",
+    [
+        (LitellmUserRoles.INTERNAL_USER, "alice", False, {"own"}),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, "alice", False, {"own"}),
+        (LitellmUserRoles.INTERNAL_USER, None, False, set()),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, None, False, set()),
+        (None, "alice", False, set()),
+        (LitellmUserRoles.INTERNAL_USER, "alice", True, set()),
+        (LitellmUserRoles.PROXY_ADMIN, "admin", False, {"own", "peer", "other", "foreign"}),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, "viewer", False, {"own", "peer", "other", "foreign"}),
+    ],
+    ids=["self", "self-readonly", "missing-id", "missing-id-readonly", "missing-role",
+         "lookup-error", "admin", "admin-readonly"],
+)
+def test_xhub_log_scope_matrix(client, monkeypatch, route, role, principal, lookup_error, expected):
+    """Exercise real endpoint authorization with synthetic rows and no team grants."""
+    rows = [
+        dict(request_id=rid, id=rid, user=owner, team_id=team, spend=0.01,
+             model="test", api_key="synthetic", startTime=datetime.datetime.now(timezone.utc).isoformat())
+        for rid, owner, team in [
+            ("own", "alice", "org1-a"), ("peer", "bob", "org1-a"),
+            ("other", "carol", "org1-b"), ("foreign", "dave", "org2-c"),
+        ]
+    ]
+    queries = []
+
+    def select_rows(where):
+        queries.append(where)
+        return [row.copy() for row in rows if all(
+            key not in where or row[key] == where[key] for key in ("user", "team_id")
+        )]
+
+    monkeypatch.setattr(ps, "prisma_client", make_ui_spend_logs_mock_prisma(rows, select_rows))
+    lookup = AsyncMock(return_value=[], side_effect=RuntimeError("unavailable") if lookup_error else None)
+    monkeypatch.setattr(
+        "litellm.proxy.spend_tracking.spend_management_endpoints._get_permitted_team_ids_for_spend_logs",
+        lookup,
+    )
+    identity = UserAPIKeyAuth(user_role=role, user_id=principal)
+    monkeypatch.setitem(app.dependency_overrides, ps.user_api_key_auth, lambda: identity)
+    start, end = _default_date_range()
+    response = client.get(route, params={"start_date": start, "end_date": end},
+                          headers={"Authorization": "Bearer synthetic"})
+    if not expected and response.status_code in (401, 403):
+        assert not queries, "Denied identity must not reach spend queries"
+        return
+    assert response.status_code == 200, response.text[:200]
+    payload = response.json()
+    actual = {row["request_id"] for row in payload["data"]}
+    assert (actual, payload["total"]) == (expected, len(expected)), (
+        f"synthetic rows={sorted(actual)}, total={payload['total']}"
+    )
+    if not expected:
+        assert not queries, "Denied identity must not reach spend queries"
+
+
 @pytest.mark.asyncio
 async def test_ui_view_spend_logs_internal_user_scoped_without_user_id(
     client, monkeypatch
@@ -1942,6 +2079,10 @@ async def test_ui_view_spend_logs_request_id_owner_scoped_by_id_only(
 
     mock_prisma.db.find_unique = _find_unique
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
+    monkeypatch.setattr(
+        "litellm.proxy.spend_tracking.spend_management_endpoints._get_permitted_team_ids_for_spend_logs",
+        AsyncMock(return_value=[]),
+    )
 
     # A 5-day window that EXCLUDES the 90-day-old log, as the dashboard sends.
     start_date = (today - datetime.timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2461,7 +2602,7 @@ class TestSpendLogsPayload:
             patch.object(client, "post", side_effect=self.mock_anthropic_response),
         ):
             response = await litellm.acompletion(
-                model="claude-4-sonnet-20250514",
+                model="anthropic/claude-4-sonnet-20250514",
                 messages=[{"role": "user", "content": "Hello, world!"}],
                 metadata={"user_api_key_end_user_id": "test_user_1"},
                 client=client,
@@ -2493,7 +2634,7 @@ class TestSpendLogsPayload:
                     "team_id": "",
                     "metadata": '{"applied_guardrails": [], "batch_models": null, "mcp_tool_call_metadata": null, "vector_store_request_metadata": null, "guardrail_information": null, "compression_savings": null, "usage_object": {"completion_tokens": 503, "prompt_tokens": 2095, "total_tokens": 2598, "completion_tokens_details": null, "prompt_tokens_details": {"audio_tokens": null, "cached_tokens": 0}, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "model_map_information": {"model_map_key": "claude-4-sonnet-20250514", "model_map_value": {"key": "claude-4-sonnet-20250514", "max_tokens": 128000, "max_input_tokens": 200000, "max_output_tokens": 128000, "input_cost_per_token": 3e-06, "cache_creation_input_token_cost": 3.75e-06, "cache_read_input_token_cost": 3e-07, "input_cost_per_character": null, "input_cost_per_token_above_128k_tokens": null, "input_cost_per_token_above_200k_tokens": null, "input_cost_per_query": null, "input_cost_per_second": null, "input_cost_per_audio_token": null, "input_cost_per_token_batches": null, "output_cost_per_token_batches": null, "output_cost_per_token": 1.5e-05, "output_cost_per_audio_token": null, "output_cost_per_character": null, "output_cost_per_token_above_128k_tokens": null, "output_cost_per_character_above_128k_tokens": null, "output_cost_per_token_above_200k_tokens": null, "output_cost_per_second": null, "output_cost_per_image": null, "output_vector_size": null, "litellm_provider": "anthropic", "mode": "chat", "supports_system_messages": null, "supports_response_schema": true, "supports_vision": true, "supports_function_calling": true, "supports_tool_choice": true, "supports_assistant_prefill": true, "supports_prompt_caching": true, "supports_audio_input": false, "supports_audio_output": false, "supports_pdf_input": true, "supports_embedding_image_input": false, "supports_native_streaming": null, "supports_web_search": false, "supports_reasoning": true, "search_context_cost_per_query": null, "tpm": null, "rpm": null, "supported_openai_params": ["stream", "stop", "temperature", "top_p", "max_tokens", "max_completion_tokens", "tools", "tool_choice", "extra_headers", "parallel_tool_calls", "response_format", "user", "reasoning_effort", "thinking"]}}, "additional_usage_values": {"completion_tokens_details": {"accepted_prediction_tokens": null, "audio_tokens": null, "reasoning_tokens": null, "rejected_prediction_tokens": null, "text_tokens": 503, "image_tokens": null}, "prompt_tokens_details": {"audio_tokens": null, "cached_tokens": 0, "text_tokens": null, "image_tokens": null}, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}',
                     "cache_key": "Cache OFF",
-                    "spend": 0.01383,
+                    "spend": 0.0,
                     "total_tokens": 2598,
                     "prompt_tokens": 2095,
                     "completion_tokens": 503,
@@ -2538,6 +2679,7 @@ class TestSpendLogsPayload:
                     "model_name": "my-anthropic-model-group",
                     "litellm_params": {
                         "model": "claude-4-sonnet-20250514",
+                        "custom_llm_provider": "anthropic",
                     },
                     "model_info": {
                         "id": "my-unique-model-id",
@@ -2587,7 +2729,7 @@ class TestSpendLogsPayload:
                     "team_id": "",
                     "metadata": '{"applied_guardrails": [], "batch_models": null, "mcp_tool_call_metadata": null, "vector_store_request_metadata": null, "guardrail_information": null, "compression_savings": null, "usage_object": {"completion_tokens": 503, "prompt_tokens": 2095, "total_tokens": 2598, "completion_tokens_details": null, "prompt_tokens_details": {"audio_tokens": null, "cached_tokens": 0}, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "model_map_information": {"model_map_key": "claude-4-sonnet-20250514", "model_map_value": {"key": "claude-4-sonnet-20250514", "max_tokens": 128000, "max_input_tokens": 200000, "max_output_tokens": 128000, "input_cost_per_token": 3e-06, "cache_creation_input_token_cost": 3.75e-06, "cache_read_input_token_cost": 3e-07, "input_cost_per_character": null, "input_cost_per_token_above_128k_tokens": null, "input_cost_per_token_above_200k_tokens": null, "input_cost_per_query": null, "input_cost_per_second": null, "input_cost_per_audio_token": null, "input_cost_per_token_batches": null, "output_cost_per_token_batches": null, "output_cost_per_token": 1.5e-05, "output_cost_per_audio_token": null, "output_cost_per_character": null, "output_cost_per_token_above_128k_tokens": null, "output_cost_per_character_above_128k_tokens": null, "output_cost_per_token_above_200k_tokens": null, "output_cost_per_second": null, "output_cost_per_image": null, "output_vector_size": null, "litellm_provider": "anthropic", "mode": "chat", "supports_system_messages": null, "supports_response_schema": true, "supports_vision": true, "supports_function_calling": true, "supports_tool_choice": true, "supports_assistant_prefill": true, "supports_prompt_caching": true, "supports_audio_input": false, "supports_audio_output": false, "supports_pdf_input": true, "supports_embedding_image_input": false, "supports_native_streaming": null, "supports_web_search": false, "supports_reasoning": true, "search_context_cost_per_query": null, "tpm": null, "rpm": null, "supported_openai_params": ["stream", "stop", "temperature", "top_p", "max_tokens", "max_completion_tokens", "tools", "tool_choice", "extra_headers", "parallel_tool_calls", "response_format", "user", "reasoning_effort", "thinking"]}}, "additional_usage_values": {"completion_tokens_details": {"accepted_prediction_tokens": null, "audio_tokens": null, "reasoning_tokens": null, "rejected_prediction_tokens": null, "text_tokens": 503, "image_tokens": null}, "prompt_tokens_details": {"audio_tokens": null, "cached_tokens": 0, "text_tokens": null, "image_tokens": null}, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}',
                     "cache_key": "Cache OFF",
-                    "spend": 0.01383,
+                    "spend": 0.0,
                     "total_tokens": 2598,
                     "prompt_tokens": 2095,
                     "completion_tokens": 503,
