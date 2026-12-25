@@ -107,10 +107,19 @@ v1.96.5 已完成后端请求日志读取隔离，但 Dashboard 仍存在两个�
 
 回滚：回退本 PR 的前端提交，不需要数据库恢复或 API 回滚。
 
-## 9. 发布与验证
+## 9. PR #9 实现记录
 
-- 新建独立前端 PR，关联实现 Issue；
-- 运行对应 vitest/类型检查/构建检查；
-- 使用普通用户、Team Admin、Proxy Admin 三类账号手工验证 URL、菜单和网络请求；
-- 发布后观察 401 数量、日志 API 403/200 比例和页面错误；
+- PR：`#9`，`fix/xhub-log-ui-guard` → `xhub-qiniu`
+- 实现文件：`ui/litellm-dashboard/src/app/(dashboard)/logs/page.tsx`、`ui/litellm-dashboard/src/app/(dashboard)/logs/page.test.tsx`、`ui/litellm-dashboard/src/components/view_logs/log_filter_logic.tsx`、`ui/litellm-dashboard/src/components/view_logs/log_filter_logic.test.tsx`
+- 路由守卫：Proxy Admin / Proxy Admin Viewer 直接允许；Internal User / Internal Viewer 只有在 UI 配置包含 `logs` 时允许；权限信息缺失时拒绝并不渲染日志表格。
+- 团队查询：只有 Proxy Admin / Proxy Admin Viewer 执行 `fetchAllTeams`；普通用户不请求全量团队。
+- 后端授权：保持 v1.96.5 的服务端 scope，前端不以 `user_id` 或 `team_id` 扩大范围。
+
+## 10. 发布与验证
+
+- [x] 新建独立前端 PR #9，关联 Issue #8 和 Proposal #7；
+- [x] 运行日志筛选和页面守卫定向测试：43 passed；
+- [ ] 运行完整前端类型检查（当前仓库既有测试类型错误和缺失静态资源错误）；
+- [ ] 使用普通用户、Team Admin、Proxy Admin 三类账号手工验证 URL、菜单和网络请求；
+- [ ] 发布后观察 401 数量、日志 API 403/200 比例和页面错误；
 - 不在此 PR 中提交、推送、合并或打 Tag，除非另行确认。

@@ -26,6 +26,7 @@ vi.mock("@/components/key_team_helpers/filter_helpers", () => ({
 }));
 
 import { uiSpendLogsCall } from "../networking";
+import { fetchAllTeams } from "@/components/key_team_helpers/filter_helpers";
 
 const emptyResponse: PaginatedResponse = {
   data: [],
@@ -176,6 +177,21 @@ describe("useLogFilterLogic", () => {
 
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(uiSpendLogsCall).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("team filter loading", () => {
+    it("does not load all teams for internal users", async () => {
+      renderFilterHook({ userRole: "Internal User" });
+
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(fetchAllTeams).not.toHaveBeenCalled();
+    });
+
+    it("loads all teams for proxy admins", async () => {
+      renderFilterHook({ userRole: "Admin" });
+
+      await waitFor(() => expect(fetchAllTeams).toHaveBeenCalledWith("test-token"));
     });
   });
 

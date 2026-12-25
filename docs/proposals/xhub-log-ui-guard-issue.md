@@ -4,7 +4,7 @@
 - 目标分支：`xhub-qiniu`
 - 关联 Proposal：`xhub-log-ui-guard-proposal.md`（XHUB-LOG-UI-A v1，accepted）
 - 关联后端：Proposal #4 / Issue #5 / PR #6
-- 状态：accepted，待创建实现 PR
+- 状态：accepted，PR #9 实现中
 - 决策日期：2026-12-25
 
 ## 背景与证据
@@ -69,6 +69,15 @@ ui/litellm-dashboard/src/components/leftnav.tsx（仅在必须复用权限判断
 风险：页面权限配置与服务端角色不一致，可能导致合法用户看不到入口。处理：复用现有菜单权限源，后端继续作为最终边界。
 
 回滚：回退本 Issue 对应的前端提交；无需数据库恢复，不回滚 v1.96.5 后端日志隔离。
+
+## PR #9 实现记录
+
+- PR：`#9`，`fix/xhub-log-ui-guard` → `xhub-qiniu`
+- 实现提交：待提交（当前改动尚未 commit/push）
+- 已修改：`logs/page.tsx`、`view_logs/log_filter_logic.tsx`
+- 路由守卫：Proxy Admin / Proxy Admin Viewer 直接允许；Internal User / Internal Viewer 仅当 `enabled_ui_pages_internal_users` 包含 `logs` 时允许；缺失权限信息默认拒绝。
+- 团队查询：仅 Proxy Admin / Proxy Admin Viewer 调用 `fetchAllTeams`；普通用户不再请求全量团队。
+- 后端授权：保持 v1.96.5 的服务端 scope，不以客户端参数扩权。
 
 ## 完成定义
 

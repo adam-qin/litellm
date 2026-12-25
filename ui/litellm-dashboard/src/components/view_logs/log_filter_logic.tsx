@@ -6,6 +6,7 @@ import { Team } from "../key_team_helpers/key_list";
 import { fetchAllTeams } from "../../components/key_team_helpers/filter_helpers";
 import { defaultPageSize } from "../constants";
 import { LOGS_SORT_FIELD_MAP, type LogEntry, type LogsSortField } from "./columns";
+const proxyAdminRoles = ["Admin", "Admin Viewer", "proxy_admin", "proxy_admin_viewer"];
 
 export interface PaginatedResponse {
   data: LogEntry[];
@@ -194,6 +195,7 @@ export function useLogFilterLogic({
     total_pages: 0,
   };
 
+  const canLoadAllTeams = !!accessToken && proxyAdminRoles.includes(userRole ?? "");
   const allTeamsQueryOptions: UseQueryOptions<Team[], Error> = {
     queryKey: ["allTeamsForLogFilters", accessToken],
     queryFn: async () => {
@@ -201,7 +203,7 @@ export function useLogFilterLogic({
       const teamsData = await fetchAllTeams(accessToken);
       return teamsData || [];
     },
-    enabled: !!accessToken,
+    enabled: canLoadAllTeams,
   };
 
   const { data: allTeams } = useQuery(allTeamsQueryOptions);
