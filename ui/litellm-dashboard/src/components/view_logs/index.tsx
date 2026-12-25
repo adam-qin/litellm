@@ -5,15 +5,17 @@ import DeletedTeamsPage from "../DeletedTeamsPage/DeletedTeamsPage";
 import AuditLogsPanel from "./AuditLogsPanel";
 import RequestLogsPanel from "./RequestLogsPanel";
 import { AntDLoadingSpinner } from "../ui/AntDLoadingSpinner";
+import type { SpendLogsAccess } from "../networking";
 
 interface SpendLogsTableProps {
   accessToken: string | null;
   token: string | null;
   userRole: string | null;
   userID: string | null;
+  logAccess?: SpendLogsAccess | null;
 }
 
-export default function SpendLogsTable({ accessToken, token, userRole, userID }: SpendLogsTableProps) {
+export default function SpendLogsTable({ accessToken, token, userRole, userID, logAccess }: SpendLogsTableProps) {
   const [activeTab, setActiveTab] = useState("request logs");
 
   if (!accessToken || !token || !userRole || !userID) {
@@ -41,6 +43,7 @@ export default function SpendLogsTable({ accessToken, token, userRole, userID }:
               userRole={userRole}
               userID={userID}
               isActive={activeTab === "request logs"}
+              logAccess={logAccess}
             />
           </TabPanel>
           <TabPanel>

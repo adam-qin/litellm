@@ -3534,6 +3534,18 @@ export const getProxyUISettings = async (accessToken: string) => {
   }
 };
 
+export interface SpendLogsAccess {
+  can_view_logs: boolean;
+  can_view_own_logs: boolean;
+  can_view_team_logs: boolean;
+  is_global_admin: boolean;
+  permitted_team_ids: string[] | null;
+}
+
+export const getSpendLogsAccess = async (accessToken: string): Promise<SpendLogsAccess> => {
+  return await apiClient.get(`/spend/logs/access`, { accessToken });
+};
+
 export const getUISettings = async (accessToken: string) => {
   /**
    * Get UI-specific configuration flags from the database

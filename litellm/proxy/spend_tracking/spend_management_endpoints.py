@@ -1615,6 +1615,44 @@ async def calculate_spend(request: SpendCalculateRequest):
 
 
 @router.get(
+    "/spend/logs/access",
+    tags=["Budget & Spend Tracking"],
+    dependencies=[Depends(user_api_key_auth)],
+    responses={200: {"model": Dict[str, Any]}},
+)
+async def spend_logs_access(
+    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+) -> Dict[str, Any]:
+    """Return the server-authoritative spend-log capabilities for this principal.
+
+    This endpoint is only a UI capability hint. Every spend-log data endpoint
+    independently resolves the authenticated user's scope before querying data.
+    """
+    if _is_admin_view_safe(user_api_key_dict=user_api_key_dict):
+        return {
+            "can_view_logs": True,
+            "can_view_own_logs": True,
+            "can_view_team_logs": True,
+            "is_global_admin": True,
+            "permitted_team_ids": None,
+        }
+
+    from litellm.proxy.proxy_server import prisma_client
+
+    caller_user_id, permitted_team_ids = await _get_non_admin_spend_log_scope(
+        prisma_client=prisma_client,
+        user_api_key_dict=user_api_key_dict,
+    )
+    return {
+        "can_view_logs": True,
+        "can_view_own_logs": caller_user_id is not None,
+        "can_view_team_logs": bool(permitted_team_ids),
+        "is_global_admin": False,
+        "permitted_team_ids": permitted_team_ids,
+    }
+
+
+@router.get(
     "/spend/logs/v2",
     tags=["Budget & Spend Tracking"],
     dependencies=[Depends(user_api_key_auth)],

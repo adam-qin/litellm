@@ -1,13 +1,11 @@
 import moment from "moment";
 import { keepPreviousData, useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import type { ColumnFiltersState, PaginationState, SortingState } from "@tanstack/react-table";
-import { uiSpendLogsCall } from "../networking";
+import { uiSpendLogsCall, type SpendLogsAccess } from "../networking";
 import { Team } from "../key_team_helpers/key_list";
 import { fetchAllTeams } from "../../components/key_team_helpers/filter_helpers";
 import { defaultPageSize } from "../constants";
 import { LOGS_SORT_FIELD_MAP, type LogEntry, type LogsSortField } from "./columns";
-const proxyAdminRoles = ["Admin", "Admin Viewer", "proxy_admin", "proxy_admin_viewer"];
-
 export interface PaginatedResponse {
   data: LogEntry[];
   total: number;
@@ -106,6 +104,7 @@ export function useLogFilterLogic({
   pagination,
   isCustomDate,
   sorting,
+  logAccess,
 }: {
   accessToken: string | null;
   token: string | null;
@@ -120,6 +119,7 @@ export function useLogFilterLogic({
   pagination: PaginationState;
   isCustomDate: boolean;
   sorting: SortingState;
+  logAccess?: SpendLogsAccess | null;
 }) {
   const pageSize = pagination.pageSize || defaultPageSize;
   const activeSort = sorting[0] ?? DEFAULT_LOGS_SORTING[0];
@@ -139,6 +139,7 @@ export function useLogFilterLogic({
       filterByCurrentUser ? userID : null,
       sortBy,
       sortOrder,
+      logAccess?.permitted_team_ids,
     ],
     queryFn: async () => {
       if (!accessToken || !token || !userRole || !userID) {
@@ -179,7 +180,13 @@ export function useLogFilterLogic({
         },
       });
     },
-    enabled: !!accessToken && !!token && !!userRole && !!userID && activeTab === "request logs",
+    enabled:
+      !!accessToken &&
+      !!token &&
+      !!userRole &&
+      !!userID &&
+      logAccess?.can_view_logs === true &&
+      activeTab === "request logs",
     refetchInterval: getLiveTailRefetchInterval(isLiveTail, pagination.pageIndex),
     placeholderData: keepPreviousData,
     refetchIntervalInBackground: false,
@@ -195,9 +202,12 @@ export function useLogFilterLogic({
     total_pages: 0,
   };
 
-  const canLoadAllTeams = !!accessToken && proxyAdminRoles.includes(userRole ?? "");
+  const canLoadAllTeams =
+    !!accessToken &&
+    logAccess?.is_global_admin === true;
+  const permittedTeamIds = logAccess?.permitted_team_ids;
   const allTeamsQueryOptions: UseQueryOptions<Team[], Error> = {
-    queryKey: ["allTeamsForLogFilters", accessToken],
+    queryKey: ["allTeamsForLogFilters", accessToken, permittedTeamIds],
     queryFn: async () => {
       if (!accessToken) return [];
       const teamsData = await fetchAllTeams(accessToken);
@@ -211,6 +221,9 @@ export function useLogFilterLogic({
   return {
     logsQuery,
     filteredLogs,
+    // Non-global callers do not fetch the all-teams endpoint. Their team IDs
+    // remain enforced by the backend; no client-side team list is treated as
+    // an authorization source.
     allTeams,
   };
 }

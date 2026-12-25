@@ -52,6 +52,13 @@ const defaultProps = {
   pagination: FIRST_PAGE,
   isCustomDate: true,
   sorting: DEFAULT_LOGS_SORTING,
+  logAccess: {
+    can_view_logs: true,
+    can_view_own_logs: true,
+    can_view_team_logs: true,
+    is_global_admin: true,
+    permitted_team_ids: null,
+  },
 };
 
 type HookOverrides = Partial<Parameters<typeof useLogFilterLogic>[0]>;
@@ -182,7 +189,16 @@ describe("useLogFilterLogic", () => {
 
   describe("team filter loading", () => {
     it("does not load all teams for internal users", async () => {
-      renderFilterHook({ userRole: "Internal User" });
+      renderFilterHook({
+        userRole: "Internal User",
+        logAccess: {
+          can_view_logs: true,
+          can_view_own_logs: true,
+          can_view_team_logs: false,
+          is_global_admin: false,
+          permitted_team_ids: [],
+        },
+      });
 
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(fetchAllTeams).not.toHaveBeenCalled();

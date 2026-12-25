@@ -478,6 +478,41 @@ async def test_assert_user_can_view_request_id_rejects_both_users_none():
 
 
 @pytest.mark.asyncio
+async def test_spend_logs_access_returns_global_scope_for_proxy_admin(monkeypatch):
+    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin")
+    result = await spend_management_endpoints.spend_logs_access(auth)
+    assert result == {
+        "can_view_logs": True,
+        "can_view_own_logs": True,
+        "can_view_team_logs": True,
+        "is_global_admin": True,
+        "permitted_team_ids": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_access_returns_team_scope_for_internal_user(monkeypatch):
+    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="alice")
+    monkeypatch.setattr(
+        spend_management_endpoints,
+        "_get_non_admin_spend_log_scope",
+        AsyncMock(return_value=("alice", ["team-a"])),
+    )
+    result = await spend_management_endpoints.spend_logs_access(auth)
+    assert result["can_view_logs"] is True
+    assert result["can_view_team_logs"] is True
+    assert result["permitted_team_ids"] == ["team-a"]
+
+
+@pytest.mark.asyncio
+async def test_spend_logs_access_fails_closed_for_missing_identity():
+    auth = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id=None)
+    with pytest.raises(HTTPException) as exc_info:
+        await spend_management_endpoints.spend_logs_access(auth)
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.asyncio
 async def test_assert_spend_log_row_in_scope_uses_canonical_user_and_team_scope(monkeypatch):
     auth = UserAPIKeyAuth(
         user_role=LitellmUserRoles.INTERNAL_USER,

@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AutoRouterModelGroupsProvider } from "@/components/shared/table_cells";
 import { internalUserRoles } from "../../utils/roles";
 import type { KeyResponse } from "../key_team_helpers/key_list";
-import { keyInfoV1Call } from "../networking";
+import { keyInfoV1Call, type SpendLogsAccess } from "../networking";
 import KeyInfoView from "../templates/key_info_view";
 import type { LogEntry } from "./columns";
 import { AGENT_CALL_TYPES, MCP_CALL_TYPES } from "./constants";
@@ -32,6 +32,7 @@ interface RequestLogsPanelProps {
   userRole: string;
   userID: string;
   isActive: boolean;
+  logAccess?: SpendLogsAccess | null;
 }
 
 interface SessionComposition {
@@ -40,7 +41,7 @@ interface SessionComposition {
   mcp: number;
 }
 
-export default function RequestLogsPanel({ accessToken, token, userRole, userID, isActive }: RequestLogsPanelProps) {
+export default function RequestLogsPanel({ accessToken, token, userRole, userID, isActive, logAccess }: RequestLogsPanelProps) {
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: PAGE_SIZE });
   const [sorting, setSorting] = useState<SortingState>(DEFAULT_LOGS_SORTING);
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
@@ -80,6 +81,7 @@ export default function RequestLogsPanel({ accessToken, token, userRole, userID,
     pagination,
     isCustomDate,
     sorting,
+    logAccess,
   });
 
   // Follow the table's own last fetch so a live-tail refresh carries the filter

@@ -1,10 +1,11 @@
-# XHUB-LOG-UI-001｜收敛日志页面入口与团队筛选请求
+# XHUB-LOG-UI-001｜统一服务端日志能力与页面访问范围
 
 - 类型：bug / UX / 权限边界
 - 目标分支：`xhub-qiniu`
 - 关联 Proposal：`xhub-log-ui-guard-proposal.md`（XHUB-LOG-UI-A v1，accepted）
 - 关联后端：Proposal #4 / Issue #5 / PR #6
-- 状态：accepted，PR #9 实现中
+- 关联前端：PR #9（扩展为前后端协作变更）
+- 状态：accepted，方案 A v2 实现中
 - 决策日期：2026-12-25
 
 ## 背景与证据
@@ -17,7 +18,8 @@ v1.96.5 后端已统一请求日志读取 scope，但 Dashboard 仍存在：
 
 ## 目标
 
-1. `/ui/logs/` 使用与菜单一致的权限判断；
+1. 新增 `GET /spend/logs/access`，由服务端返回当前认证主体的日志访问能力；
+2. `/ui/logs/` 使用服务端能力判断页面准入；
 2. 无权限时 fail-closed，不渲染 `SpendLogsTable`，不发起日志和全量团队请求；
 3. 普通用户日志页不调用全量团队列表；
 4. 管理员/具备团队筛选能力的用户保留团队筛选；
@@ -26,8 +28,8 @@ v1.96.5 后端已统一请求日志读取 scope，但 Dashboard 仍存在：
 
 ## 非目标
 
-- 不修改后端 Python；
-- 不调整 `/spend/logs/*` API；
+- 不修改现有 `/spend/logs/*` 数据查询授权范围；
+- 不将前端能力响应当作后端日志查询授权；
 - 不改健康、License、Plugin 全局请求策略；
 - 不改 Proxy Admin 的全局能力；
 - 不改数据库、日志写入或版本源。
@@ -59,7 +61,8 @@ ui/litellm-dashboard/src/components/leftnav.tsx（仅在必须复用权限判断
 - [ ] Team Admin / `/spend/logs` 成员可加载本人及授权团队日志；
 - [ ] Proxy Admin / Viewer 行为保持不变；
 - [ ] 普通用户不再因日志页面请求全量团队接口；
-- [ ] 前端测试、类型检查和构建通过；
+- [x] 前端日志定向测试通过：43 passed；
+- [ ] 全量 TypeScript 检查和构建通过（当前仓库既有类型错误，`tsc --noEmit` 仍失败）；
 - [ ] 手工网络面板验证关键接口状态和请求数量；
 - [ ] `git diff --check` 通过；
 - [ ] 不包含 token、Cookie、临时抓取数据、构建产物或 unrelated leftover。
