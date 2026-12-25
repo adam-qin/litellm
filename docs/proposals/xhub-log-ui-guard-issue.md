@@ -73,7 +73,7 @@ ui/litellm-dashboard/src/components/leftnav.tsx（仅在必须复用权限判断
 ## PR #9 实现记录
 
 - PR：`#9`，`fix/xhub-log-ui-guard` → `xhub-qiniu`
-- 实现提交：待提交（当前改动尚未 commit/push）
+- 实现提交：`742e039120d27159c79a91f5c23253093db8477a`，已推送到 `fix/xhub-log-ui-guard`
 - 已修改：`logs/page.tsx`、`view_logs/log_filter_logic.tsx`
 - 路由守卫：Proxy Admin / Proxy Admin Viewer 直接允许；Internal User / Internal Viewer 仅当 `enabled_ui_pages_internal_users` 包含 `logs` 时允许；缺失权限信息默认拒绝。
 - 团队查询：仅 Proxy Admin / Proxy Admin Viewer 调用 `fetchAllTeams`；普通用户不再请求全量团队。
