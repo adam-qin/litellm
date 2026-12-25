@@ -2784,6 +2784,56 @@ async def test_add_team_org_context_noop_for_static_team_route():
     assert out == body
 
 
+@pytest.mark.parametrize(
+    "role,allowed_routes",
+    [
+        (LitellmUserRoles.INTERNAL_USER.value, "internal_user_routes"),
+        (LitellmUserRoles.INTERNAL_USER_VIEW_ONLY.value, "internal_user_view_only_routes"),
+    ],
+)
+def test_internal_users_can_access_spend_logs_capability_route(role, allowed_routes):
+    """The UI capability endpoint must be reachable by both internal-user roles."""
+    from litellm.proxy._types import LiteLLMRoutes
+
+    user_obj = LiteLLM_UserTable(
+        user_id="test_user",
+        user_email="test@example.com",
+        user_role=role,
+    )
+    valid_token = UserAPIKeyAuth(user_id="test_user", user_role=role)
+    request = MagicMock(spec=Request)
+    request.query_params = {}
+
+    RouteChecks.non_proxy_admin_allowed_routes_check(
+        user_obj=user_obj,
+        _user_role=role,
+        route="/spend/logs/access",
+        request=request,
+        valid_token=valid_token,
+        request_data={},
+    )
+    assert RouteChecks.check_route_access(
+        route="/spend/logs/access",
+        allowed_routes=getattr(LiteLLMRoutes, allowed_routes).value,
+    )
+
+
+def test_business_virtual_key_cannot_use_spend_logs_capability_route():
+    """LLM-only business keys must not gain management-log access."""
+    valid_token = UserAPIKeyAuth(
+        user_id="test_user",
+        allowed_routes=["llm_api_routes"],
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        RouteChecks.is_virtual_key_allowed_to_call_route(
+            route="/spend/logs/access",
+            valid_token=valid_token,
+        )
+
+    assert exc_info.value.status_code == 403
+
+
 def test_patch_team_route_has_same_reach_as_team_update():
     """/team/{team_id} is reachable by org admins (in org_admin_allowed_routes) but
     NOT by regular internal users or the role-agnostic self_managed_routes — the
