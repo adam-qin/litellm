@@ -642,10 +642,10 @@ def _secret_manager_premium_error():
 
 class TestVaultPremiumGate:
     """XHub self-hosted deployments do not always carry a LiteLLM Enterprise
-    license. The premium gate stays on by default; operators opt in explicitly
-    with `XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=true`.
+    license. The premium gate is disabled by default on XHub; operators can
+    restore it explicitly with `XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=false`.
 
-    Without that, `POST /config_overrides/hashicorp_vault` fails during
+    If explicitly disabled, `POST /config_overrides/hashicorp_vault` fails during
     `initialize_secret_manager()` and no Vault config is ever persisted.
     """
 
@@ -657,8 +657,18 @@ class TestVaultPremiumGate:
 
         return HashicorpSecretManager()
 
-    def test_manager_blocked_without_license_by_default(self, monkeypatch):
+    def test_manager_blocked_without_explicit_opt_in(self, monkeypatch):
         monkeypatch.delenv("XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS", raising=False)
+        monkeypatch.setenv("HCP_VAULT_ADDR", "https://vault.example.com")
+        monkeypatch.setenv("HCP_VAULT_TOKEN", "vault-token")
+        monkeypatch.setattr(ps, "premium_user", False)
+
+        with pytest.raises(SecretManagerPremiumGateError):
+            self._init_manager()
+        assert _is_premium_gate_error(ValueError(_PREMIUM_ERROR))
+
+    def test_manager_blocked_with_explicit_opt_out(self, monkeypatch):
+        monkeypatch.setenv("XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS", "false")
         monkeypatch.setenv("HCP_VAULT_ADDR", "https://vault.example.com")
         monkeypatch.setenv("HCP_VAULT_TOKEN", "vault-token")
         monkeypatch.setattr(ps, "premium_user", False)

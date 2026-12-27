@@ -159,7 +159,7 @@ def test_invalid_strategy_in_group_raises():
         )
 
 
-def test_unknown_model_in_group_warns_but_does_not_raise(caplog):
+def test_unknown_model_in_group_does_not_warn_at_init(caplog):
     import logging
 
     with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
@@ -172,7 +172,7 @@ def test_unknown_model_in_group_warns_but_does_not_raise(caplog):
                 }
             ],
         )
-    assert "model-not-in-list" in caplog.text
+    assert "model-not-in-list" not in caplog.text
     assert router._model_to_group.get("model-not-in-list") == "g1"
 
 

@@ -2796,6 +2796,42 @@ def test_should_include_deployment():
     )
 
 
+def test_get_router_model_info_falls_back_for_unmapped_custom_model(monkeypatch):
+    """custom_openai models absent from the built-in map must use deployment model_info."""
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-6.2-sol",
+                "litellm_params": {
+                    "model": "custom_openai/gpt-6.2-sol",
+                    "api_base": "https://example.invalid/v1",
+                },
+                "model_info": {"id": "custom-1", "max_input_tokens": 50},
+            }
+        ],
+        enable_pre_call_checks=True,
+    )
+    deployment = router.get_deployment(model_id="custom-1")
+    assert deployment is not None
+
+    model_info = router.get_router_model_info(
+        deployment=deployment.to_json(), received_model_name="gpt-6.2-sol"
+    )
+    assert model_info["max_input_tokens"] == 50
+
+    mock_logger = MagicMock()
+    monkeypatch.setattr("litellm.router.verbose_router_logger", mock_logger)
+    monkeypatch.setattr(router, "_count_pre_call_check_tokens", lambda **kwargs: 100)
+
+    with pytest.raises(litellm.ContextWindowExceededError):
+        router._pre_call_checks(
+            model="gpt-6.2-sol",
+            healthy_deployments=[deployment.to_json()],
+            messages=[{"role": "user", "content": "hi"}],
+        )
+    mock_logger.exception.assert_not_called()
+
+
 def test_pre_call_checks_skips_token_count_without_max_input_tokens(monkeypatch):
     """
     tiktoken token counting is the dominant on-loop cost for large prompts. When no
