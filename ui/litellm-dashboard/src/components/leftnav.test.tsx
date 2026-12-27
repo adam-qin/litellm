@@ -39,6 +39,16 @@ const collectNavKeys = (): string[] =>
   menuGroups.flatMap((group) => group.items.flatMap((item) => [item.key, ...(item.children ?? []).map((c) => c.key)]));
 
 describe("Sidebar (leftnav)", () => {
+  it("requires both page visibility and server permission for member logs", () => {
+    const pages = ["api-keys", "llm-playground", "models"];
+    const visible = (allow: string[] | null, capability: boolean) =>
+      getVisibleMenuGroups("Internal User", false, allow, capability).flatMap(g => g.items.map(i => i.key));
+    expect(visible(pages, true)).not.toContain("logs");
+    expect(visible([...pages, "logs"], false)).not.toContain("logs");
+    expect(visible([...pages, "logs"], true)).toContain("logs");
+    expect(visible(null, false)).not.toContain("logs");
+    expect(visible(null, true)).toContain("logs");
+  });
   it("filters menu groups according to the supplied role", () => {
     const labels = (role: string, isOrgAdmin = false) =>
       getVisibleMenuGroups(role, isOrgAdmin).flatMap((group) =>

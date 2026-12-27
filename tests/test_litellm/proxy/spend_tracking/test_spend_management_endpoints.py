@@ -26,7 +26,8 @@ def _default_spend_log_scope_mock(monkeypatch, request):
     if "team_admin_can_view_team_spend" in test_name:
         team_ids = ["team_admin_team"]
     elif "team_member_with_spend_logs_permission" in test_name:
-        team_ids = ["team_perm"]
+        # Exercise real policy resolution; only the user/team stores are faked.
+        return
     monkeypatch.setattr(
         "litellm.proxy.spend_tracking.spend_management_endpoints._get_permitted_team_ids_for_spend_logs",
         AsyncMock(return_value=team_ids),
@@ -3700,7 +3701,7 @@ async def test_build_ui_spend_logs_response_sums_multi_round_session_spend():
 @pytest.mark.asyncio
 async def test_can_team_member_view_log_with_spend_logs_permission(monkeypatch):
     """
-    Non-admin team member WITH /spend/logs permission should be allowed.
+    Legacy member grants must not allow team-wide reads.
     """
 
     class MockTeam:
@@ -3732,7 +3733,7 @@ async def test_can_team_member_view_log_with_spend_logs_permission(monkeypatch):
     allowed = await spend_management_endpoints._can_team_member_view_log(
         prisma, auth, "team_abc"
     )
-    assert allowed is True
+    assert allowed is False
 
 
 @pytest.mark.asyncio
@@ -3774,13 +3775,11 @@ async def test_can_team_member_view_log_without_spend_logs_permission(monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY])
 async def test_ui_view_spend_logs_team_member_with_spend_logs_permission(
-    client, monkeypatch
+    client, monkeypatch, role
 ):
-    """
-    A non-admin team member with /spend/logs permission should see team-wide
-    spend logs when filtering by that team_id.
-    """
+    """Resolve actual membership, including mixed member/admin teams."""
     mock_spend_logs = [
         {
             "id": "log1",
@@ -3824,13 +3823,25 @@ async def test_ui_view_spend_logs_team_member_with_spend_logs_permission(
     async def team_lookup(where):
         return TeamTable() if where == {"team_id": "team_perm"} else None
 
-    monkeypatch.setattr(
-        "litellm.proxy.proxy_server.prisma_client",
-        make_ui_spend_logs_mock_prisma(mock_spend_logs, filter_by_team, team_lookup),
-    )
-    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
-        user_role=LitellmUserRoles.INTERNAL_USER, user_id="member_1"
-    )
+    from types import SimpleNamespace
+
+    prisma = make_ui_spend_logs_mock_prisma(mock_spend_logs, filter_by_team, team_lookup)
+    monkeypatch.setattr(ps, "prisma_client", prisma)
+    caller = UserAPIKeyAuth(user_role=role, user_id="member_1")
+    user = SimpleNamespace(teams=["team_perm"])
+    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_user_object", AsyncMock(return_value=user))
+    teams = [TeamTable()]
+    repo = MagicMock()
+    repo.table.find_many = AsyncMock(return_value=teams)
+    monkeypatch.setattr(spend_management_endpoints, "TeamRepository", lambda _: repo)
+    scope = spend_management_endpoints._get_non_admin_spend_log_scope
+    assert await scope(prisma, caller) == ("member_1", [])
+    check = spend_management_endpoints._assert_spend_log_row_in_scope
+    await check(prisma, caller, SimpleNamespace(user="member_1", team_id="team_perm"))
+    with pytest.raises(HTTPException) as denied:
+        await check(prisma, caller, SimpleNamespace(user="member_2", team_id="team_perm"))
+    assert denied.value.status_code == 403
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: caller
 
     try:
         start_date, end_date = _default_date_range()
@@ -3843,10 +3854,18 @@ async def test_ui_view_spend_logs_team_member_with_spend_logs_permission(
             },
             headers={"Authorization": "Bearer sk-test"},
         )
-        assert response.status_code == 200
-        data = response.json()
-        assert data["total"] == 2
-        assert len(data["data"]) == 2
+        assert response.status_code == 403
+        access = await spend_management_endpoints.spend_logs_access(user_api_key_dict=caller)
+        assert access["can_view_own_logs"] is True
+        assert access["can_view_team_logs"] is False
+        assert access["permitted_team_ids"] == []
+        managed = MagicMock()
+        managed.model_dump.return_value = {
+            "team_id": "managed", "members_with_roles": [{"user_id": "member_1", "role": "admin"}]
+        }
+        user.teams.append("managed")
+        teams.append(managed)
+        assert await scope(prisma, caller) == ("member_1", ["managed"])
     finally:
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 

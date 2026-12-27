@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { canAccessLogsPage } from "./page";
+import { logAccessErrorMessage } from "../hooks/useSpendLogsAccess";
+
+it("distinguishes expired sessions, denials and unavailable checks", () => {
+  expect(logAccessErrorMessage({ status: 401 })).toContain("重新登录");
+  expect(logAccessErrorMessage({ response: { status: 403 } })).toContain("无权");
+  expect(logAccessErrorMessage({ status: 500 })).toContain("重试");
+  expect(logAccessErrorMessage(new Error())).toContain("重试");
+});
 
 describe("canAccessLogsPage", () => {
   it("allows server-authorized own-log access", () => {
