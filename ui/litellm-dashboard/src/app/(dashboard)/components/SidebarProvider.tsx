@@ -19,9 +19,11 @@ const SidebarProvider = ({
   onToggleCollapsed,
 }: SidebarProviderProps) => {
   const { accessToken } = useAuthorized();
-  const [enabledPagesInternalUsers, setEnabledPagesInternalUsers] = useState<string[] | null>(null);
+  const [enabledPagesInternalUsers, setEnabledPagesInternalUsers] = useState<string[] | null>();
 
   useEffect(() => {
+    let active = true;
+    setEnabledPagesInternalUsers(undefined);
     const fetchUISettings = async () => {
       if (!accessToken) {
         return;
@@ -31,7 +33,7 @@ const SidebarProvider = ({
         const settings = await getUISettings(accessToken);
 
         // API returns 'values' not 'settings'
-        if (settings?.values?.enabled_ui_pages_internal_users !== undefined) {
+        if (active && settings?.values?.enabled_ui_pages_internal_users !== undefined) {
           setEnabledPagesInternalUsers(settings.values.enabled_ui_pages_internal_users);
         }
       } catch (error) {
@@ -40,6 +42,7 @@ const SidebarProvider = ({
     };
 
     fetchUISettings();
+    return () => { active = false; };
   }, [accessToken]);
 
   return (

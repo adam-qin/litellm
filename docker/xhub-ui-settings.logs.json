@@ -1,0 +1,3 @@
+{
+  "enabled_ui_pages_internal_users": ["api-keys", "llm-playground", "models", "logs"]
+}

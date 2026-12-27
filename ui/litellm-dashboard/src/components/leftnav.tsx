@@ -3,6 +3,7 @@ import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import { useHealthReadinessDetails } from "@/app/(dashboard)/hooks/healthReadiness/useHealthReadinessDetails";
 import { useLogout } from "@/app/(dashboard)/hooks/useLogout";
 import { getProxyBaseUrl } from "@/components/networking";
+import { useSpendLogsAccess } from "@/app/(dashboard)/hooks/useSpendLogsAccess";
 import { useTheme } from "@/contexts/ThemeContext";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -237,12 +238,14 @@ export const getVisibleMenuGroups = (
   userRole: string,
   isOrgAdmin: boolean,
   enabledPagesInternalUsers?: string[] | null,
+  canViewLogs = false,
 ): MenuGroup[] => {
   const isAdmin = isAdminRole(userRole);
   const filterItemsByRole = (items: MenuItem[]): MenuItem[] =>
     items
       .map((item) => ({ ...item, children: item.children ? filterItemsByRole(item.children) : undefined }))
       .filter((item) => {
+        if (item.key === "logs" && !isAdmin && !canViewLogs) return false;
         if (item.children && item.children.length === 0) return false;
         if (item.key === "organizations" || item.key === "users") {
           const hasRoleAccess = !item.roles || item.roles.includes(userRole) || isOrgAdmin;
@@ -336,7 +339,13 @@ const Sidebar_: React.FC<SidebarProps> = ({
     );
   }, [userId, organizations]);
 
-  const visibleGroups = getVisibleMenuGroups(userRole, isOrgAdmin, enabledPagesInternalUsers);
+  const checkLogs = !isAdminRole(userRole) &&
+    (enabledPagesInternalUsers === null || enabledPagesInternalUsers?.includes("logs") === true);
+  const access = useSpendLogsAccess(accessToken, userId, checkLogs);
+  const visibleGroups = getVisibleMenuGroups(
+    userRole, isOrgAdmin, enabledPagesInternalUsers,
+    checkLogs && !access.isError && access.data?.can_view_logs === true,
+  );
 
   const toggleGroup = (key: string) => {
     if (collapsed) {

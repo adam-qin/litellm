@@ -3656,27 +3656,17 @@ async def _can_team_member_view_log(
 ) -> bool:
     """
     Check if the requesting user can view spend logs for the given team.
-    Returns True if the team exists and the user is either a team admin or
-    a team member with the ``/spend/logs`` permission.
+    Only actual team administrators have team-wide scope.
     """
-    from litellm.proxy.management_endpoints.common_utils import (
-        _is_user_team_admin,
-        _team_member_has_permission,
-    )
+    from litellm.proxy.management_endpoints.common_utils import _is_user_team_admin
 
-    if team_id is None:
+    if not team_id or not _can_user_view_spend_log(user_api_key_dict):
         return False
     team_row = await TeamRepository(prisma_client).table.find_unique(where={"team_id": team_id})
     if team_row is None:
         return False
     team_obj = LiteLLM_TeamTable(**team_row.model_dump())
-    if _is_user_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
-        return True
-    return _team_member_has_permission(
-        user_api_key_dict=user_api_key_dict,
-        team_obj=team_obj,
-        permission=KeyManagementRoutes.SPEND_LOGS.value,
-    )
+    return _is_user_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj)
 
 
 def _can_user_view_spend_log(user_api_key_dict: UserAPIKeyAuth) -> bool:
@@ -3789,15 +3779,12 @@ async def _get_permitted_team_ids_for_spend_logs(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> List[str]:
     """
-    Return team IDs where the user is either a team admin or has the
-    ``/spend/logs`` permission, allowing them to view team-wide spend logs.
+    Return only teams administered by this caller. Historical member grants
+    never expand request-log scope, including in mixed-role teams.
     """
     # Imported here to avoid circular import: proxy_server imports this module.
     from litellm.proxy.auth.auth_checks import get_user_object
-    from litellm.proxy.management_endpoints.common_utils import (
-        _is_user_team_admin,
-        _team_member_has_permission,
-    )
+    from litellm.proxy.management_endpoints.common_utils import _is_user_team_admin
     from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
 
     user_obj = await get_user_object(
@@ -3816,11 +3803,5 @@ async def _get_permitted_team_ids_for_spend_logs(
     for team_row in team_rows:
         team_obj = LiteLLM_TeamTable(**team_row.model_dump())
         if _is_user_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
-            permitted.append(team_obj.team_id)
-        elif _team_member_has_permission(
-            user_api_key_dict=user_api_key_dict,
-            team_obj=team_obj,
-            permission=KeyManagementRoutes.SPEND_LOGS.value,
-        ):
             permitted.append(team_obj.team_id)
     return permitted
