@@ -231,9 +231,8 @@ def _premium_gate_error_detail() -> str:
     """Actionable guidance instead of dumping upstream's enterprise sales copy."""
     return (
         "Hashicorp Vault secret manager requires a LiteLLM Enterprise license. "
-        "Set LITELLM_LICENSE in the proxy environment, or for XHub self-hosted "
-        "deployments set "
-        f"{XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR}=true and restart the proxy."
+        "Set LITELLM_LICENSE in the proxy environment, or explicitly set "
+        f"{XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR}=true for an entitled XHub self-hosted deployment."
     )
 
 

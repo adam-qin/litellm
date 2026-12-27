@@ -89,19 +89,22 @@ LiteLLM 上游把 Vault secret manager 作为 Enterprise 付费特性：没有�
 `LITELLM_LICENSE` 时，管理后台保存 Vault 配置会报
 `Hashicorp secret manager is only available for premium users`。
 
-XHub 自托管可以在确认自身有权使用该特性后，显式开启开关：
+LiteLLM 上游将 HashiCorp Vault 作为 premium secret manager。XHub 自托管默认保持该门禁。
+确认具备自托管使用授权后，可显式开启：
 
 ```dotenv
 XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=true
 ```
 
-开关默认关闭（即保持 LiteLLM 上游行为）。开启后：
+开启后：
 
 - 启动时 `general_settings.key_management_system: hashicorp_vault` 可以正常初始化；
 - `POST /config_overrides/hashicorp_vault` 可以正常保存并跨 Pod 同步；
-- 每次绕过都会打印一条 WARNING 日志，便于审计。
+- 每次绕过都会打印一条 WARNING，便于审计。
 
-如果已购买 Enterprise 授权，直接设置 `LITELLM_LICENSE` 即可，不需要该开关。
+未设置或设置为 `false` 时，无有效 `LITELLM_LICENSE` 会保持 premium 门禁；DB 轮询中的预期拒绝只记录一次 WARNING，不会每 10 秒重复输出 traceback。
+
+如果已购买 Enterprise 授权，直接设置 `LITELLM_LICENSE` 即可。
 
 ### 允许门户跳过 XHub 虚拟密钥存储
 

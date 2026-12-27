@@ -26,6 +26,56 @@ class RoutingArgs(LiteLLMPydanticObjectBase):
     max_latency_list_size: int = 10
 
 
+def _as_seconds(value: Union[float, timedelta]) -> float:
+    """Normalize router timestamps to float seconds for cache storage."""
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    return float(value)
+
+
+def _get_usage_metrics(response_obj: Any) -> tuple[Optional[int], Optional[int]]:
+    """Return (output/completion tokens, total tokens) across response formats."""
+    usage = getattr(response_obj, "usage", None)
+    if usage is None and isinstance(response_obj, dict):
+        usage = response_obj.get("usage")
+    if usage is None:
+        return None, None
+
+    def _value(name: str) -> Optional[int]:
+        value = getattr(usage, name, None)
+        if value is None and isinstance(usage, dict):
+            value = usage.get(name)
+        return value if isinstance(value, int) and value >= 0 else None
+
+    output_tokens = _value("completion_tokens")
+    if output_tokens is None:
+        output_tokens = _value("output_tokens")
+    total_tokens = _value("total_tokens")
+    if total_tokens is None:
+        input_tokens = _value("prompt_tokens")
+        if input_tokens is None:
+            input_tokens = _value("input_tokens")
+        if input_tokens is not None and output_tokens is not None:
+            total_tokens = input_tokens + output_tokens
+    return output_tokens, total_tokens
+
+
+def _calculate_latency_metrics(
+    response_obj: Any,
+    response_seconds: float,
+    ttft_seconds: Optional[float],
+) -> tuple[float, Optional[float], int]:
+    """Use one latency/token contract for sync and async callbacks."""
+    output_tokens, total_tokens = _get_usage_metrics(response_obj)
+    if output_tokens is None or output_tokens <= 0:
+        return response_seconds, None, total_tokens or 0
+    latency = safe_divide_seconds(response_seconds, output_tokens) or response_seconds
+    ttft = None
+    if ttft_seconds is not None:
+        ttft = safe_divide_seconds(ttft_seconds, output_tokens)
+    return float(latency), (float(ttft) if ttft is not None else None), total_tokens or 0
+
+
 class LowestLatencyLoggingHandler(CustomLogger):
     test_flag: bool = False
     logged_success: int = 0
@@ -73,40 +123,21 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 precise_minute = f"{current_date}-{current_hour}-{current_minute}"
 
                 response_ms = end_time - start_time
+                response_seconds = _as_seconds(response_ms)
                 time_to_first_token_response_time = None
 
                 if kwargs.get("stream", None) is not None and kwargs["stream"] is True:
                     # only log ttft for streaming request
                     time_to_first_token_response_time = kwargs.get("completion_start_time", end_time) - start_time
 
-                final_value: Union[float, timedelta] = response_ms
-                time_to_first_token: Optional[float] = None
-                total_tokens = 0
-
-                if isinstance(response_obj, ModelResponse):
-                    _usage = getattr(response_obj, "usage", None)
-                    if _usage is not None:
-                        completion_tokens = _usage.completion_tokens
-                        total_tokens = _usage.total_tokens
-
-                        # Handle both timedelta and float response times
-                        if isinstance(response_ms, timedelta):
-                            response_seconds = response_ms.total_seconds()
-                        else:
-                            response_seconds = response_ms
-
-                        final_value = safe_divide_seconds(response_seconds, completion_tokens)
-                        if final_value is not None:
-                            final_value = float(final_value)
-                        else:
-                            final_value = response_seconds
-
-                        if time_to_first_token_response_time is not None:
-                            if isinstance(time_to_first_token_response_time, timedelta):
-                                ttft_seconds = time_to_first_token_response_time.total_seconds()
-                            else:
-                                ttft_seconds = time_to_first_token_response_time
-                            time_to_first_token = safe_divide_seconds(ttft_seconds, completion_tokens)
+                ttft_seconds = (
+                    _as_seconds(time_to_first_token_response_time)
+                    if time_to_first_token_response_time is not None
+                    else None
+                )
+                final_value, time_to_first_token, total_tokens = _calculate_latency_metrics(
+                    response_obj, response_seconds, ttft_seconds
+                )
 
                 # ------------
                 # Update usage
@@ -262,39 +293,20 @@ class LowestLatencyLoggingHandler(CustomLogger):
                 precise_minute = f"{current_date}-{current_hour}-{current_minute}"
 
                 response_ms = end_time - start_time
+                response_seconds = _as_seconds(response_ms)
                 time_to_first_token_response_time = None
                 if kwargs.get("stream", None) is not None and kwargs["stream"] is True:
                     # only log ttft for streaming request
                     time_to_first_token_response_time = kwargs.get("completion_start_time", end_time) - start_time
 
-                final_value: Union[float, timedelta] = response_ms
-                total_tokens = 0
-                time_to_first_token: Optional[float] = None
-
-                if isinstance(response_obj, ModelResponse):
-                    _usage = getattr(response_obj, "usage", None)
-                    if _usage is not None:
-                        completion_tokens = _usage.completion_tokens
-                        total_tokens = _usage.total_tokens
-
-                        # Handle both timedelta and float response times
-                        if isinstance(response_ms, timedelta):
-                            response_seconds = response_ms.total_seconds()
-                        else:
-                            response_seconds = response_ms
-
-                        final_value = safe_divide_seconds(response_seconds, completion_tokens)
-                        if final_value is not None:
-                            final_value = float(final_value)
-                        else:
-                            final_value = response_ms
-
-                        if time_to_first_token_response_time is not None:
-                            if isinstance(time_to_first_token_response_time, timedelta):
-                                ttft_seconds = time_to_first_token_response_time.total_seconds()
-                            else:
-                                ttft_seconds = time_to_first_token_response_time
-                            time_to_first_token = safe_divide_seconds(ttft_seconds, completion_tokens)
+                ttft_seconds = (
+                    _as_seconds(time_to_first_token_response_time)
+                    if time_to_first_token_response_time is not None
+                    else None
+                )
+                final_value, time_to_first_token, total_tokens = _calculate_latency_metrics(
+                    response_obj, response_seconds, ttft_seconds
+                )
                 # ------------
                 # Update usage
                 # ------------

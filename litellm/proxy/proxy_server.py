@@ -3895,6 +3895,7 @@ class ProxyConfig:
         self.exact_cache_scope = ExactCacheScope.KEY
         self._last_semantic_filter_config: Optional[Dict[str, Any]] = None
         self._last_hashicorp_vault_config: Optional[Dict[str, Any]] = None
+        self._last_hashicorp_vault_gate_warning: Optional[str] = None
         self.worker_registry: List["WorkerRegistryEntry"] = []
         self.config_sync_subscriber: ConfigSyncSubscriber | None = None
 
@@ -6438,6 +6439,7 @@ class ProxyConfig:
             if db_record is None or db_record.config_value is None:
                 if self._last_hashicorp_vault_config is not None:
                     _clear_hashicorp_vault_state(self)
+                self._last_hashicorp_vault_gate_warning = None
                 return
 
             config_data = _parse_config_value(db_record.config_value)
@@ -6470,18 +6472,28 @@ class ProxyConfig:
                 raise
 
             self._last_hashicorp_vault_config = config_data.copy()
+            self._last_hashicorp_vault_gate_warning = None
             verbose_proxy_logger.debug("Hashicorp Vault config override loaded from DB")
         except Exception as e:
             if _is_premium_gate_error(e):
-                verbose_proxy_logger.warning(
-                    "Hashicorp Vault config found in DB but this pod is not licensed for the "
-                    "Vault secret manager. Set LITELLM_LICENSE, or set "
-                    "XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS=true on XHub self-hosted deployments."
+                error_text = str(e)
+                if self._last_hashicorp_vault_gate_warning != error_text:
+                    verbose_proxy_logger.warning(
+                        "Hashicorp Vault config found in DB but the Vault secret manager gate rejected it. "
+                        "Set LITELLM_LICENSE, or leave XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS unset/true on XHub "
+                        "self-hosted deployments. Error: %s",
+                        error_text,
+                    )
+                    self._last_hashicorp_vault_gate_warning = error_text
+                else:
+                    verbose_proxy_logger.debug(
+                        "Hashicorp Vault config still blocked by the Vault secret manager gate; skipping duplicate log."
+                    )
+            else:
+                verbose_proxy_logger.exception(
+                    "Error loading Hashicorp Vault config override from DB: %s",
+                    str(e),
                 )
-            verbose_proxy_logger.exception(
-                "Error loading Hashicorp Vault config override from DB: %s",
-                str(e),
-            )
 
     async def _check_and_reload_model_cost_map(self, prisma_client: PrismaClient):
         """

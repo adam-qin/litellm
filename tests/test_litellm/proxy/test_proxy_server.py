@@ -5349,6 +5349,48 @@ async def test_init_hashicorp_vault_config_override_restores_virtual_key_setting
         monkeypatch.delenv("HCP_VAULT_TOKEN", raising=False)
 
 
+@pytest.mark.asyncio
+async def test_init_hashicorp_vault_config_override_logs_gate_once(monkeypatch):
+    """A license-gate rejection must surface once, not traceback every poll."""
+    import json
+
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.secret_managers.hashicorp_secret_manager import (
+        SecretManagerPremiumGateError,
+    )
+
+    proxy_config = ProxyConfig()
+    config_data = {"vault_addr": "https://vault.example.com", "vault_token": "token"}
+    record = MagicMock(config_value=json.dumps(config_data))
+    mock_prisma_client = MagicMock()
+    mock_prisma_client.db.litellm_configoverrides.find_unique = AsyncMock(
+        return_value=record
+    )
+    proxy_config._decrypt_db_variables = MagicMock(return_value=config_data.copy())
+    gate_error = SecretManagerPremiumGateError(
+        "Hashicorp secret manager is only available for premium users."
+    )
+    proxy_config.initialize_secret_manager = MagicMock(side_effect=gate_error)
+    mock_logger = MagicMock()
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.verbose_proxy_logger", mock_logger
+    )
+
+    try:
+        await proxy_config._init_hashicorp_vault_config_override(
+            prisma_client=mock_prisma_client
+        )
+        await proxy_config._init_hashicorp_vault_config_override(
+            prisma_client=mock_prisma_client
+        )
+    finally:
+        monkeypatch.delenv("HCP_VAULT_ADDR", raising=False)
+        monkeypatch.delenv("HCP_VAULT_TOKEN", raising=False)
+
+    assert mock_logger.warning.call_count == 1
+    mock_logger.exception.assert_not_called()
+
+
 def test_update_config_fields_uppercases_env_vars(monkeypatch):
     """
     Ensure environment variables pulled from DB are uppercased when applied so
