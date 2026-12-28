@@ -49,6 +49,14 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         record = await self.table.find_unique(where={"sso_user_id": sso_user_id})
         return self._to_model(record)
 
+    async def link_null_sso_user_id(self, user_id: str, sso_user_id: str) -> bool:
+        """Atomically link an unlinked user to an SSO identity."""
+        result = await self.table.update_many(
+            where={"user_id": user_id, "sso_user_id": None},
+            data={"sso_user_id": sso_user_id},
+        )
+        return getattr(result, "count", result.get("count", 0) if isinstance(result, dict) else 0) > 0
+
     async def find_by_organization_id(self, organization_id: str) -> List[LiteLLM_UserTable]:
         """Find all users in an organization."""
         records = await self.table.find_many(where={"organization_id": organization_id})

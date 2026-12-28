@@ -11,6 +11,7 @@ Run checks for:
 
 import asyncio
 import math
+import os
 import re
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Type, Union, cast
@@ -97,6 +98,7 @@ from litellm.repositories.table_repositories import (
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router import Router
+from litellm.secret_managers.main import str_to_bool
 from litellm.utils import get_utc_datetime
 
 from .auth_checks_organization import (
@@ -115,6 +117,7 @@ else:
 
 last_db_access_time = LimitedSizeOrderedDict(max_size=100)
 db_cache_expiry = DEFAULT_IN_MEMORY_TTL  # refresh every 5s
+email_in_use_checked_at = LimitedSizeOrderedDict(max_size=1000)
 
 all_routes = LiteLLMRoutes.openai_routes.value + LiteLLMRoutes.management_routes.value
 
@@ -1569,44 +1572,70 @@ def get_role_based_routes(
     )
 
 
+def read_email_verified(value: object) -> Optional[bool]:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return str_to_bool(value)
+    return None
+
+
+def _escape_email_for_ilike(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _email_equals(user_email: str) -> Dict[str, str]:
+    return {"equals": _escape_email_for_ilike(user_email), "mode": "insensitive"}
+
+
+def _email_fallback_links_any_user() -> bool:
+    return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
+
+
+async def _email_belongs_to_another_user(
+    prisma_client: PrismaClient, user_email: str, user_id: str
+) -> bool:
+    if _email_fallback_links_any_user():
+        return False
+    holder = await UserRepository(prisma_client).table.find_first(
+        where={"user_email": _email_equals(user_email), "user_id": {"not": user_id}}
+    )
+    return holder is not None
+
+
 async def _get_fuzzy_user_object(
     prisma_client: PrismaClient,
     sso_user_id: Optional[str] = None,
     user_email: Optional[str] = None,
+    email_verified: Optional[bool] = None,
 ) -> Optional[LiteLLM_UserTable]:
-    """
-    Checks if sso user is in db.
-
-    Called when user id match is not found in db.
-
-    - Check if sso_user_id is user_id in db
-    - Check if sso_user_id is sso_user_id in db
-    - Check if user_email is user_email in db
-    - If not, create new user with user_email and sso_user_id and user_id = sso_user_id
-    """
-
+    """Resolve an SSO user without linking an unverified email to another SSO identity."""
     response = None
     if sso_user_id is not None:
         response = await UserRepository(prisma_client).table.find_unique(
-            where={"sso_user_id": sso_user_id},
-            include={"organization_memberships": True},
+            where={"sso_user_id": sso_user_id}, include={"organization_memberships": True}
         )
 
-    if response is None and user_email is not None:
-        # Use case-insensitive query to handle emails with different casing
-        # This matches the pattern used in _check_duplicate_user_email
+    if response is None and user_email is not None and (email_verified is not False or _email_fallback_links_any_user()):
+        where = {"user_email": _email_equals(user_email)}
+        if sso_user_id is not None and not _email_fallback_links_any_user():
+            where["sso_user_id"] = None
         response = await UserRepository(prisma_client).table.find_first(
-            where={"user_email": {"equals": user_email, "mode": "insensitive"}},
-            include={"organization_memberships": True},
+            where=where, include={"organization_memberships": True}
         )
-
-        if response is not None and sso_user_id is not None:  # update sso_user_id
-            asyncio.create_task(  # background task to update user with sso id
-                UserRepository(prisma_client).table.update(
-                    where={"user_id": response.user_id},
-                    data={"sso_user_id": sso_user_id},
+        if response is not None and sso_user_id is not None:
+            if _email_fallback_links_any_user():
+                asyncio.create_task(
+                    UserRepository(prisma_client).table.update(
+                        where={"user_id": response.user_id}, data={"sso_user_id": sso_user_id}
+                    )
                 )
-            )
+            else:
+                linked = await UserRepository(prisma_client).link_null_sso_user_id(response.user_id, sso_user_id)
+                if not linked:
+                    response = await UserRepository(prisma_client).table.find_unique(
+                        where={"sso_user_id": sso_user_id}, include={"organization_memberships": True}
+                    )
 
     return response
 
@@ -1622,6 +1651,7 @@ async def get_user_object(
     sso_user_id: Optional[str] = None,
     user_email: Optional[str] = None,
     check_db_only: Optional[bool] = None,
+    email_verified: Optional[bool] = None,
 ) -> Optional[LiteLLM_UserTable]:
     """
     - Check if user id in proxy User Table
@@ -1661,6 +1691,7 @@ async def get_user_object(
                     prisma_client=prisma_client,
                     sso_user_id=sso_user_id,
                     user_email=user_email,
+                    email_verified=email_verified,
                 )
 
         else:
@@ -1677,9 +1708,17 @@ async def get_user_object(
                 scalar_default_params = {
                     key: value for key, value in default_params.items() if key not in ("teams", "available_teams")
                 }
+                new_user_email = user_email
+                if user_email is not None and await _email_belongs_to_another_user(prisma_client, user_email, user_id):
+                    new_user_email = None
                 new_user_params: Dict[str, Any] = {
                     "user_id": user_id,
-                    **({"user_email": user_email} if user_email is not None else {}),
+                    **({"user_email": new_user_email} if new_user_email is not None else {}),
+                    **(
+                        {"sso_user_id": sso_user_id}
+                        if sso_user_id is not None and not _email_fallback_links_any_user()
+                        else {}
+                    ),
                     **scalar_default_params,
                 }
                 if (

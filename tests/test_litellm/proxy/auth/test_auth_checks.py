@@ -2930,6 +2930,94 @@ async def test_get_fuzzy_user_object_case_insensitive_email():
     assert call_args.kwargs["include"] == {"organization_memberships": True}
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(True, True), (False, False), ("true", True), ("false", False), (None, None), ("unknown", None)],
+)
+def test_read_email_verified_normalizes_idp_values(value, expected):
+    from litellm.proxy.auth.auth_checks import read_email_verified
+
+    assert read_email_verified(value) is expected
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_user_object_does_not_link_verified_user_to_existing_sso():
+    mock_prisma = MagicMock()
+    table = mock_prisma.db.litellm_usertable
+    existing = LiteLLM_UserTable(
+        user_id="existing-user",
+        sso_user_id="other-sso",
+        user_email="user@example.com",
+        organization_memberships=[],
+    )
+    table.find_unique = AsyncMock(return_value=None)
+    table.find_first = AsyncMock(return_value=None)
+
+    from litellm.proxy.auth.auth_checks import _get_fuzzy_user_object
+
+    result = await _get_fuzzy_user_object(
+        mock_prisma,
+        sso_user_id="new-sso",
+        user_email="user@example.com",
+        email_verified=True,
+    )
+
+    assert result is None
+    assert table.find_first.await_args.kwargs["where"]["sso_user_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_user_object_atomically_links_unlinked_email_user():
+    mock_prisma = MagicMock()
+    table = mock_prisma.db.litellm_usertable
+    existing = LiteLLM_UserTable(
+        user_id="existing-user",
+        sso_user_id=None,
+        user_email="user_100%25@example.com",
+        organization_memberships=[],
+    )
+    table.find_unique = AsyncMock(return_value=None)
+    table.find_first = AsyncMock(return_value=existing)
+    table.update_many = AsyncMock(return_value={"count": 1})
+
+    from litellm.proxy.auth.auth_checks import _get_fuzzy_user_object
+
+    result = await _get_fuzzy_user_object(
+        mock_prisma,
+        sso_user_id="new-sso",
+        user_email="user_100%25@example.com",
+        email_verified=True,
+    )
+
+    assert result == existing
+    assert table.find_first.await_args.kwargs["where"]["sso_user_id"] is None
+    assert table.find_first.await_args.kwargs["where"]["user_email"]["equals"] == "user\\_100\\%25@example.com"
+    assert table.update_many.await_args.kwargs["where"] == {
+        "user_id": "existing-user",
+        "sso_user_id": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_fuzzy_user_object_skips_unverified_email_fallback():
+    mock_prisma = MagicMock()
+    table = mock_prisma.db.litellm_usertable
+    table.find_unique = AsyncMock(return_value=None)
+    table.find_first = AsyncMock(return_value=None)
+
+    from litellm.proxy.auth.auth_checks import _get_fuzzy_user_object
+
+    result = await _get_fuzzy_user_object(
+        mock_prisma,
+        sso_user_id="new-sso",
+        user_email="user@example.com",
+        email_verified=False,
+    )
+
+    assert result is None
+    table.find_first.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_custom_auth_common_checks_opt_in():
     """

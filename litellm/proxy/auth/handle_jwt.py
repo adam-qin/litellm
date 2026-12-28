@@ -45,7 +45,7 @@ from litellm.proxy._types import (
     TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_checks import can_team_access_model
+from litellm.proxy.auth.auth_checks import can_team_access_model, read_email_verified
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.user_api_key_cache import (
     UserApiKeyCache,
@@ -510,6 +510,9 @@ class JWTHandler:
         ):
             return True
         return False
+
+    def get_email_verified(self, token: dict) -> Optional[bool]:
+        return read_email_verified(token.get("email_verified"))
 
     def get_user_email(self, token: dict, default_value: Optional[str]) -> Optional[str]:
         if self._has_trusted_issuer_normalized_claim(token=token, claim=self.LITELLM_USER_EMAIL_CLAIM):
@@ -1452,6 +1455,7 @@ class JWTAuthManager:
         proxy_logging_obj: ProxyLogging,
         route: str,
         org_alias: Optional[str] = None,
+        email_verified: Optional[bool] = None,
     ) -> Tuple[
         Optional[LiteLLM_UserTable],
         Optional[LiteLLM_OrganizationTable],
@@ -1514,6 +1518,7 @@ class JWTAuthManager:
                     proxy_logging_obj=proxy_logging_obj,
                     user_email=user_email,
                     sso_user_id=user_id,
+                    email_verified=email_verified,
                 )
                 if user_id
                 else None
@@ -2210,6 +2215,7 @@ class JWTAuthManager:
             proxy_logging_obj=proxy_logging_obj,
             route=route,
             org_alias=org_alias,
+            email_verified=jwt_handler.get_email_verified(jwt_valid_token),
         )
 
         # Derive org_id from org_object if resolved by alias

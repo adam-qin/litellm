@@ -82,7 +82,7 @@ from litellm.proxy._types import (
     TeamMemberAddRequest,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, get_user_object
+from litellm.proxy.auth.auth_checks import ExperimentalUIJWTToken, get_user_object, read_email_verified
 from litellm.proxy.auth.auth_utils import (
     _get_request_ip_address,
     _has_user_setup_sso,
@@ -1122,6 +1122,7 @@ def generic_response_convertor(
         team_ids=all_teams,
         user_role=user_role,
         extra_fields=extra_fields,
+        email_verified=read_email_verified(response.get("email_verified")),
     )
 
 
@@ -1578,6 +1579,7 @@ async def get_existing_user_info_from_db(
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging,
+    email_verified: Optional[bool] = None,
 ) -> Optional[LiteLLM_UserTable]:
     try:
         user_info = await get_user_object(
@@ -1589,6 +1591,7 @@ async def get_existing_user_info_from_db(
             parent_otel_span=None,
             proxy_logging_obj=proxy_logging_obj,
             sso_user_id=user_id,
+            email_verified=email_verified,
         )
     except Exception as e:
         verbose_proxy_logger.debug(f"Error getting user object: {e}")
@@ -1605,6 +1608,7 @@ async def get_user_info_from_db(
     user_email: Optional[str],
     user_defined_values: Optional[SSOUserDefinedValues],
     alternate_user_id: Optional[str] = None,
+    email_verified: Optional[bool] = None,
 ) -> Optional[Union[LiteLLM_UserTable, NewUserResponse]]:
     try:
         potential_user_ids = []
@@ -1622,6 +1626,9 @@ async def get_user_info_from_db(
         user_email = normalize_email(
             getattr(result, "email", None) if not isinstance(result, dict) else result.get("email", None)
         )
+        email_verified = read_email_verified(
+            getattr(result, "email_verified", None) if not isinstance(result, dict) else result.get("email_verified")
+        )
 
         user_info: Optional[Union[LiteLLM_UserTable, NewUserResponse]] = None
 
@@ -1632,6 +1639,7 @@ async def get_user_info_from_db(
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
                 proxy_logging_obj=proxy_logging_obj,
+                email_verified=email_verified,
             )
             if user_info is not None:
                 break
@@ -2083,6 +2091,9 @@ async def _complete_cli_sso_callback_session(
         user_email=user_email,
         user_defined_values=user_defined_values,
         alternate_user_id=user_id,
+        email_verified=read_email_verified(
+            getattr(result, "email_verified", None) if not isinstance(result, dict) else result.get("email_verified")
+        ),
     )
     if user_info is None:
         raise HTTPException(status_code=500, detail="Failed to retrieve user information from SSO")
