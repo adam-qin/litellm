@@ -86,7 +86,11 @@ def _span_error_from_exception(
         original_exception=exception,
         traceback_str=traceback_str,
     )
+    from litellm.litellm_core_utils.provider_error_fields import sanitize_error, serialized_fields
+
+    info = sanitize_error(info, hide=True)
     return SpanError(
+        provider_specific_fields=serialized_fields(info),
         error_type=info.get("error_class") or info.get("error_code") or None,
         message=info.get("error_message") or None,
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),

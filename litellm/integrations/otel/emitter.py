@@ -68,6 +68,8 @@ def _stamp_litellm_error_attributes(span: Span, error: SpanError) -> None:
         span.set_attribute(LiteLLMError.CODE, error.code)
     if error.stack_trace:
         span.set_attribute(LiteLLMError.STACK_TRACE, error.stack_trace)
+    if error.provider_specific_fields:
+        span.set_attribute(LiteLLMError.PROVIDER_SPECIFIC_FIELDS, error.provider_specific_fields)
     if error.llm_provider:
         span.set_attribute(LiteLLMError.LLM_PROVIDER, error.llm_provider)
 

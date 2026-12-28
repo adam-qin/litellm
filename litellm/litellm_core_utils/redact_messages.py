@@ -166,6 +166,14 @@ def _redact_standard_logging_object(model_call_details: dict):
 
     redacted_str = "redacted-by-litellm"
 
+    from litellm.litellm_core_utils.provider_error_fields import redact_error_text, sanitize_error
+
+    if "error_information" in standard_logging_object:
+        standard_logging_object["error_information"] = sanitize_error(
+            standard_logging_object["error_information"], True
+        )
+    if "error_str" in standard_logging_object:
+        standard_logging_object["error_str"] = redact_error_text(standard_logging_object["error_str"])
     if standard_logging_object.get("messages") is not None:
         standard_logging_object["messages"] = [{"role": "user", "content": redacted_str}]
 

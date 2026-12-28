@@ -5018,7 +5018,9 @@ class StandardLoggingPayloadSetup:
         rate_limit_type = validate_rate_limit_type(getattr(original_exception, "rate_limit_type", None))
         budget_error = original_exception if isinstance(original_exception, BudgetExceededError) else None
 
-        return StandardLoggingPayloadErrorInformation(
+        from litellm.litellm_core_utils.provider_error_fields import relayed_provider_specific_fields
+
+        info = StandardLoggingPayloadErrorInformation(
             error_code=error_status,
             error_class=error_class,
             llm_provider=_llm_provider_in_exception,
@@ -5031,6 +5033,10 @@ class StandardLoggingPayloadSetup:
             error_budget_limit=budget_error.max_budget if budget_error else None,
             error_budget_spend=budget_error.current_cost if budget_error else None,
         )
+        fields = relayed_provider_specific_fields(original_exception)
+        if fields:
+            info["provider_specific_fields"] = fields
+        return info
 
     @staticmethod
     def get_error_information_for_logging_payload(
@@ -5381,6 +5387,14 @@ def get_standard_logging_object_payload(
             original_exception=original_exception,
             error_str=error_str,
         )
+
+        if original_exception is not None or error_str:
+            from litellm.litellm_core_utils.provider_error_fields import redact_error_text, sanitize_error
+            from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+            if litellm.redact_messages_in_exceptions or should_redact_message_logging(kwargs):
+                error_information = sanitize_error(error_information, hide=True)
+                error_str = redact_error_text(error_str)
 
         ## get final response object ##
         final_response_obj = StandardLoggingPayloadSetup.get_final_response_obj(

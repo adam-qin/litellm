@@ -831,6 +831,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": original_exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
 
             # _record_exception_on_span only stamps when error_code is set;
@@ -850,10 +851,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 name=_span_name,
                 context=trace.set_span_in_context(parent_otel_span),
             )
+            from litellm.litellm_core_utils.provider_error_fields import redact_error_text
+
             self.safe_set_attribute(
                 span=exception_logging_span,
                 key="exception",
-                value=str(original_exception),
+                value=redact_error_text(str(original_exception)),
             )
             self._set_team_attributes_on_span(
                 span=exception_logging_span,
@@ -1962,7 +1965,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             if parent_otel_span.is_recording():
                 parent_otel_span.set_status(Status(StatusCode.ERROR))
                 self.set_attributes(parent_otel_span, kwargs, response_obj)
-                self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs)
+                self._record_exception_on_span(span=parent_otel_span, kwargs=kwargs, redact_provider_prompts=True)
 
         # Create span for guardrail information — ensure proper parenting (Issue #5)
         guardrail_ctx = self._resolve_guardrail_context(
@@ -1980,7 +1983,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         ):
             parent_otel_span.end(end_time=self._to_ns(end_time))
 
-    def _record_exception_on_span(self, span: Span, kwargs: dict):
+    def _record_exception_on_span(self, span: Span, kwargs: dict, redact_provider_prompts: bool = False):
         """
         Record exception information on the span using OTEL standard methods.
 
@@ -1996,9 +1999,31 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # Get the exception object if available
             exception = kwargs.get("exception")
 
-            # Record the exception using OTEL's standard method
+            from collections.abc import Mapping
+            from litellm.litellm_core_utils.provider_error_fields import (
+                redact_error_text,
+                sanitize_error,
+                serialized_fields,
+            )
+            from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+            hide = (
+                redact_provider_prompts
+                or not self._capture_in_span()
+                or litellm.redact_messages_in_exceptions
+                or should_redact_message_logging(kwargs)
+            )
             if exception is not None:
-                span.record_exception(exception)
+                if hide and redact_error_text(str(exception)) != str(exception):
+                    span.add_event(
+                        "exception",
+                        {
+                            "exception.type": type(exception).__name__,
+                            "exception.message": redact_error_text(str(exception)),
+                        },
+                    )
+                else:
+                    span.record_exception(exception)
 
             # Get StandardLoggingPayload for structured error information
             standard_logging_payload: Optional[StandardLoggingPayload] = kwargs.get("standard_logging_object")
@@ -2009,9 +2034,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             # Extract error_information from StandardLoggingPayload
             error_information = standard_logging_payload.get("error_information")
 
-            if error_information is None:
+            if not isinstance(error_information, Mapping):
                 # Fallback to error_str if error_information is not available
                 error_str = standard_logging_payload.get("error_str")
+                if hide:
+                    error_str = redact_error_text(error_str)
                 if error_str:
                     self.safe_set_attribute(
                         span=span,
@@ -2019,6 +2046,11 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         value=error_str,
                     )
                 return
+
+            error_information = sanitize_error(error_information, hide)
+            fields = serialized_fields(error_information)
+            if fields:
+                self.safe_set_attribute(span=span, key=ErrorAttributes.ERROR_PROVIDER_SPECIFIC_FIELDS, value=fields)
 
             # Set structured error attributes from StandardLoggingPayloadErrorInformation
             if error_information.get("error_code"):
@@ -3233,11 +3265,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         value=value,
                     )
 
+            from litellm.litellm_core_utils.provider_error_fields import redact_error_text
+
             _exception = logging_payload.exception
             self.safe_set_attribute(
                 span=management_endpoint_span,
                 key="exception",
-                value=str(_exception),
+                value=redact_error_text(str(_exception)),
             )
             management_endpoint_span.set_status(Status(StatusCode.ERROR))
             management_endpoint_span.end(end_time=_end_time_ns)
@@ -3257,6 +3291,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                     "exception": _exception,
                     "standard_logging_object": {"error_information": error_information},
                 },
+                redact_provider_prompts=True,
             )
             parent_otel_span.end(end_time=_end_time_ns)
 
@@ -3332,6 +3367,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         self._record_exception_on_span(
             span=span,
             kwargs={"standard_logging_object": {"error_information": error_information}},
+            redact_provider_prompts=True,
         )
 
     def set_preprocessing_duration_attribute(self, span: Optional[Span], container: Any) -> None:

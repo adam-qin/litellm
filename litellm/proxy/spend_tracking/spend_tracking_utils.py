@@ -391,6 +391,12 @@ def get_logging_payload(kwargs, response_obj, start_time, end_time) -> SpendLogs
             if isinstance(cache_write_tokens, int) and cache_write_tokens > 0:
                 additional_usage_values["cache_creation_input_tokens"] = cache_write_tokens
     clean_metadata["additional_usage_values"] = additional_usage_values
+    if clean_metadata.get("error_information") is not None:
+        from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+        clean_metadata["error_information"] = _sanitize_error_information_for_spend_logs(
+            clean_metadata["error_information"], force_redact=should_redact_message_logging(kwargs)
+        )
 
     if litellm.cache is not None:
         cache_key = litellm.cache.get_cache_key(**kwargs)
@@ -963,6 +969,8 @@ def _redact_prompt_fields_in_guardrail_entry(
 
 def _sanitize_error_information_for_spend_logs(
     error_information: Optional[StandardLoggingPayloadErrorInformation],
+    *,
+    force_redact: bool = False,
 ) -> Optional[StandardLoggingPayloadErrorInformation]:
     """
     Sanitize ``error_information`` before it lands in ``LiteLLM_SpendLogs.metadata``.
@@ -981,12 +989,23 @@ def _sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    from collections.abc import Mapping
+    from litellm.litellm_core_utils.provider_error_fields import safe_fields
 
-    sanitized = cast(dict, {**error_information})
+    if not isinstance(error_information, Mapping):
+        return error_information
 
-    if not _should_store_prompts_and_responses_in_spend_logs():
+    sanitized = dict(error_information)
+    hide = (
+        force_redact
+        or not _should_store_prompts_and_responses_in_spend_logs()
+        or bool(litellm.redact_messages_in_exceptions)
+    )
+    provider = safe_fields(sanitized.pop("provider_specific_fields", None), hide)
+    if provider:
+        sanitized["provider_specific_fields"] = provider
+
+    if hide:
         for field in ("error_message", "traceback"):
             value = sanitized.get(field)
             if isinstance(value, str):
@@ -1089,6 +1108,22 @@ def _get_proxy_server_request_for_spend_logs_payload(
                     _request_body = _convert_to_json_serializable_dict(_request_body)
                     perform_redaction(model_call_details=_request_body, result=None)
 
+            body_meta = _request_body.get("metadata") if isinstance(_request_body, dict) else None
+            if isinstance(body_meta, dict) and "error_information" in body_meta:
+                from litellm.litellm_core_utils.redact_messages import should_redact_message_logging
+
+                _request_body = {
+                    **_request_body,
+                    "metadata": {
+                        **body_meta,
+                        "error_information": _sanitize_error_information_for_spend_logs(
+                            body_meta["error_information"],
+                            force_redact=should_redact_message_logging(
+                                {**(kwargs or {}), "litellm_params": litellm_params}
+                            ),
+                        ),
+                    },
+                }
             _request_body = _sanitize_request_body_for_spend_logs_payload(_request_body)
             _request_body_json_str = safe_dumps(_request_body)
             if LITELLM_TRUNCATED_PAYLOAD_FIELD in _request_body_json_str:

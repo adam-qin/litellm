@@ -2809,6 +2809,7 @@ class StandardLoggingPayloadErrorInformation(TypedDict, total=False):
     error_budget_entity_id: Optional[str]
     error_budget_limit: Optional[float]
     error_budget_spend: Optional[float]
+    provider_specific_fields: Optional[Dict[str, Any]]
 
 
 class GuardrailMode(TypedDict, total=False):

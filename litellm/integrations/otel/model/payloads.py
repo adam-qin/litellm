@@ -144,6 +144,7 @@ class SpanError:
     code: str | None = None
     stack_trace: str | None = None
     llm_provider: str | None = None
+    provider_specific_fields: str | None = None
 
 
 @dataclass(frozen=True)
@@ -346,7 +347,7 @@ class LLMCallSpanData:
                 total_tokens=as_int(payload.get("total_tokens")),
             ),
             finish_reasons=finish_reasons,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=as_float(payload.get("response_cost")),
             cost=LLMCost.from_breakdown(cast("Mapping[str, object] | None", payload.get("cost_breakdown"))),
             server=ServerInfo.from_api_base(context.api_base),
@@ -401,7 +402,7 @@ class MCPToolCallSpanData:
             result_json=(
                 _json_or_none(meta.get("result")) if capture_content and meta.get("result") is not None else None
             ),
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             response_cost=as_float(payload.get("response_cost")),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
@@ -450,7 +451,7 @@ class MCPListToolsSpanData:
         return cls(
             method=MCPMethod.TOOLS_LIST.value,
             session_id=None,
-            error=_parse_error(payload),
+            error=_parse_error(payload, capture_content=capture_content),
             identity=RequestContext.from_standard_logging_payload(payload).identity,
         )
 
@@ -566,14 +567,21 @@ def _finish_reasons(choices: tuple[Mapping[str, object], ...]) -> tuple[str, ...
     return tuple(r for c in choices if (r := as_str(c.get("finish_reason"))))
 
 
-def _parse_error(payload: "StandardLoggingPayload") -> SpanError | None:
+def _parse_error(payload: "StandardLoggingPayload", *, capture_content: bool = False) -> SpanError | None:
     """A ``SpanError`` for a failed request, or ``None`` on success."""
     if payload.get("status") != "failure":
         return None
-    info = cast(Mapping[str, object], payload.get("error_information") or {})
+    import litellm
+    from litellm.litellm_core_utils.provider_error_fields import redact_error_text, sanitize_error, serialized_fields
+
+    hide = not capture_content or bool(litellm.turn_off_message_logging or litellm.redact_messages_in_exceptions)
+    raw = payload.get("error_information")
+    info = sanitize_error(raw, hide) if isinstance(raw, Mapping) else {}
+    fallback = as_str(payload.get("error_str"))
     return SpanError(
+        provider_specific_fields=serialized_fields(info),
         error_type=as_str(info.get("error_class")) or as_str(info.get("error_code")),
-        message=as_str(info.get("error_message")) or as_str(payload.get("error_str")),
+        message=as_str(info.get("error_message")) or (redact_error_text(fallback) if hide else fallback),
         code=as_str(info.get("error_code")),
         stack_trace=as_str(info.get("traceback")),
         llm_provider=as_str(info.get("llm_provider")),

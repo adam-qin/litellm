@@ -161,6 +161,7 @@ class LiteLLMError:
 
     CODE: Final = "litellm.provider.error.code"
     STACK_TRACE: Final = "litellm.provider.error.stack_trace"
+    PROVIDER_SPECIFIC_FIELDS: Final = "litellm.provider.error.provider_specific_fields"
     LLM_PROVIDER: Final = "litellm.provider.error.llm_provider"
 
 

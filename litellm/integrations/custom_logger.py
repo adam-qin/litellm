@@ -874,6 +874,14 @@ class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callbac
 
         # Handle turn_off_message_logging - redact messages and responses (if not already excluded)
         if turn_off_message_logging:
+            from litellm.litellm_core_utils.provider_error_fields import redact_error_text, sanitize_error
+
+            if "error_information" in standard_logging_object_copy:
+                standard_logging_object_copy["error_information"] = sanitize_error(
+                    standard_logging_object_copy["error_information"], True
+                )
+            if "error_str" in standard_logging_object_copy:
+                standard_logging_object_copy["error_str"] = redact_error_text(standard_logging_object_copy["error_str"])
             redacted_str = "redacted-by-litellm"
 
             if "messages" not in (excluded_fields or []) and standard_logging_object_copy.get("messages") is not None:

@@ -420,6 +420,7 @@ class ErrorAttributes:
     """
 
     ERROR_STACK_TRACE = "error.stack_trace"
+    ERROR_PROVIDER_SPECIFIC_FIELDS = "error.provider_specific_fields"
     """
     The full stack trace of the error.
     Corresponds to StandardLoggingPayloadErrorInformation.traceback
