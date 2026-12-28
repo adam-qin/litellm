@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile
       target: runtime
-    image: xhub/litellm:1.108.33
+    image: xhub/litellm:1.108.35
     restart: unless-stopped
     ports:
       - "4000:4000"
@@ -12,8 +12,8 @@ services:
       DATABASE_URL: "postgresql://llmproxy:${XHUB_POSTGRES_PASSWORD:?Set XHUB_POSTGRES_PASSWORD in .env before starting XHub}@db:5432/litellm"
       STORE_MODEL_IN_DB: "True"
       LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?Set LITELLM_MASTER_KEY in .env before starting XHub}"
-      # XHub self-hosted: allow the HashiCorp Vault secret manager without a
-      # LiteLLM Enterprise license. Default is unset (upstream premium gate on).
+      # XHub self-hosted: explicitly allow HashiCorp Vault without a LiteLLM
+      # Enterprise license only after entitlement review. Default is unset.
       # XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS: "true"
       # Allow Proxy Admin callers to skip XHub Vault storage on /key/generate
       # and /key/regenerate. Default is unset (reject xhub_skip_vault_storage).

@@ -264,6 +264,20 @@ def _redis_circuit_breaker_guard(method):  # type: ignore
     return wrapper
 
 
+def _cache_json_default(obj: Any) -> Any:
+    """Serialize cache-only values that json.dumps cannot encode natively.
+
+    Router latency trackers used to write ``datetime.timedelta`` values; encode
+    them as numeric seconds instead of failing the Redis write (or storing a
+    string that latency averaging would ignore).
+    """
+    if isinstance(obj, timedelta):
+        return obj.total_seconds()
+    raise TypeError(
+        f"Object of type {type(obj).__name__} is not JSON serializable"
+    )
+
+
 class RedisCache(BaseCache):
     # if users don't provider one, use the default litellm cache
 
@@ -712,7 +726,7 @@ class RedisCache(BaseCache):
                 raise Exception("Redis client cannot set cache. Attribute not found.")
             result = await _redis_client.set(
                 name=key,
-                value=json.dumps(value),
+                value=json.dumps(value, default=_cache_json_default),
                 nx=nx,
                 ex=ttl,
             )
@@ -767,7 +781,7 @@ class RedisCache(BaseCache):
         for cache_key, cache_value in cache_list:
             cache_key = self.check_and_fix_namespace(key=cache_key)
             print_verbose(f"Set ASYNC Redis Cache PIPELINE: key: {cache_key}\nValue {cache_value}\nttl={ttl}")
-            json_cache_value = json.dumps(cache_value)
+            json_cache_value = json.dumps(cache_value, default=_cache_json_default)
             # Set the value with a TTL if it's provided.
             _td: Optional[timedelta] = None
             if ttl is not None:

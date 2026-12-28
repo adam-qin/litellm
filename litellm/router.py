@@ -984,10 +984,11 @@ class Router:
                         f"'{group.group_name}'. Each model may belong to at most one group."
                     )
                 if known_model_names and model_name not in known_model_names:
-                    verbose_router_logger.warning(
-                        "routing_groups: model_name '%s' (group '%s') is not in model_list; "
-                        "the group entry will only take effect once a deployment with that "
-                        "model_name is added.",
+                    # DB-backed deployments are attached after Router construction, so
+                    # missing names here are expected during startup and must not spam logs.
+                    verbose_router_logger.debug(
+                        "routing_groups: model_name '%s' (group '%s') is not in model_list yet; "
+                        "the group entry will take effect once a deployment with that model_name is added.",
                         model_name,
                         group.group_name,
                     )
@@ -8867,15 +8868,24 @@ class Router:
         else:
             model_info_name = model
 
-        model_info = litellm.get_model_info(model=model_info_name)
+        try:
+            model_info = litellm.get_model_info(model=model_info_name)
+        except Exception as e:
+            # Only custom_openai models are expected to be deployment-defined here.
+            # Preserve failures from other providers instead of hiding metadata bugs.
+            if custom_llm_provider != "custom_openai" or "isn't mapped yet" not in str(e):
+                raise
+            verbose_router_logger.debug(
+                "Model '%s' is not mapped in LiteLLM's model info; using deployment model_info.",
+                model_info_name,
+            )
+            model_info = {}
 
         ## CHECK USER SET MODEL INFO
         user_model_info = deployment.get("model_info") or {}
+        model_info = {**(model_info or {}), **user_model_info}
 
-        if model_info is not None:
-            model_info.update(cast(ModelInfo, user_model_info))
-
-        return model_info
+        return cast(ModelMapInfo, model_info)
 
     def get_model_info(self, id: str) -> Optional[dict]:
         """

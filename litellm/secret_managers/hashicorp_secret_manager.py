@@ -16,10 +16,9 @@ from litellm.proxy._types import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
 
-# XHub self-hosted deployments ship the HashiCorp Vault integration without a
-# LiteLLM Enterprise license. The upstream premium gate is preserved by default
-# (see `HashicorpSecretManager.__init__`): operators must explicitly opt in with
-# this env var, and every bypass is logged as a warning.
+# XHub self-hosted deployments may explicitly opt into the HashiCorp Vault
+# integration without a LiteLLM Enterprise license. The upstream premium gate
+# remains enabled by default.
 XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR = "XHUB_ALLOW_COMMUNITY_SECRET_MANAGERS"
 _TRUTHY_ENV_VALUES = ("true", "1", "yes", "on")
 
@@ -42,11 +41,7 @@ class SecretManagerPremiumGateError(ValueError):
 
 
 def _xhub_community_secret_manager_enabled() -> bool:
-    """Return True when this XHub deployment opted out of the Vault premium gate.
-
-    Default is False: without a valid `LITELLM_LICENSE`, Vault initialization
-    keeps failing exactly like upstream LiteLLM.
-    """
+    """Return True only when XHub explicitly opts out of the premium gate."""
     return (
         os.getenv(XHUB_COMMUNITY_SECRET_MANAGER_ENV_VAR, "false").strip().lower()
         in _TRUTHY_ENV_VALUES
